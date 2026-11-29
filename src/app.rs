@@ -2978,14 +2978,14 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_e_opens_focused_field_in_external_editor() {
+    fn ctrl_g_opens_focused_field_in_external_editor() {
         let mut app = App::new(vec![Request {
             url: "http://a".into(),
             body: "{\"a\":1}".into(),
             ..Default::default()
         }]);
         assert_eq!(
-            app.handle_key(ctrl('e')),
+            app.handle_key(ctrl('g')),
             Action::EditText {
                 field: TextField::Url,
                 text: "http://a".into(),
@@ -2995,7 +2995,7 @@ mod tests {
         app.focus = Focus::Request;
         app.request_tab = RequestTab::Body;
         assert_eq!(
-            app.handle_key(ctrl('e')),
+            app.handle_key(ctrl('g')),
             Action::EditText {
                 field: TextField::Body,
                 text: "{\"a\":1}".into(),
@@ -3060,7 +3060,7 @@ mod tests {
         assert_eq!(app.headers.cursor().0, 1);
         // カーソルの行から開き直せる
         assert!(matches!(
-            app.handle_key(ctrl('e')),
+            app.handle_key(ctrl('g')),
             Action::EditText { line: 2, .. }
         ));
 

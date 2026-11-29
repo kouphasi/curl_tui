@@ -771,7 +771,7 @@ pub const DEFAULTS: &[(&str, &[(&str, Command)])] = &[
             ("y", Command::VimYank),
             ("v", Command::VimVisual),
             ("shift-v", Command::VimVisualLine),
-            ("ctrl-e", Command::EditorOpenExternal),
+            ("ctrl-g", Command::EditorOpenExternal),
         ],
     ),
     // 読み取り専用のテキスト: 移動と選択・ヤンクだけ (Response のスクロールより優先する)
