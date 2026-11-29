@@ -274,7 +274,6 @@ pub fn template() -> String {
     // {{
     //   "context": "Normal",
     //   "bindings": {{
-    //     "ctrl-g": "app::Send",        // Ctrl+G also sends
     //     "space w": "app::Save",       // Space then w saves
     //     "q": null                     // q no longer quits
     //   }}
@@ -308,7 +307,6 @@ pub fn template() -> String {
     // {{
     //   "context": "Normal",
     //   "bindings": {{
-    //     "ctrl-g": "app::Send",        // Ctrl+G でも送信
     //     "space w": "app::Save",       // Space → w で保存
     //     "q": null                     // q では終了しない
     //   }}

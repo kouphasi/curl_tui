@@ -188,7 +188,6 @@ GUI のエディタを使う場合は、`EDITOR="code --wait"` のように閉�
     {
       "context": "Normal",
       "bindings": {
-        "ctrl-g": "app::Send",   // Ctrl+G でも送信
         "space w": "app::Save",  // Space → w で保存
         "q": null                // q では終了しない
       }
