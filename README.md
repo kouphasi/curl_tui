@@ -66,12 +66,11 @@ Normal はブロックカーソル、Insert はバーカーソルで表示され
 | --- | --- |
 | `Ctrl+H` / `Ctrl+J` / `Ctrl+K` / `Ctrl+L` | ペイン移動 (左 / 下 / 上 / 右) |
 | `Ctrl+W` `h`/`j`/`k`/`l` | ペイン移動 (`Ctrl+W w` / `W` で順送り / 逆送り) |
-| `Tab` / `Shift+Tab` | ペインを順番に移動 (従来の操作) |
 | `Shift+Esc` / `Ctrl+W z` | 選択中のペインを全画面表示 / 元に戻す |
 | `Ctrl+R` / `F5` / `:send` | 送信 |
 | `:w` / `:q` / `:wq` (`:x`) | 保存 / 終了 / 保存して終了 (`Ctrl+S` でも保存) |
-| `m` / `M` | メソッド切り替え |
-| `H` / `L`, `gT` / `gt`, `1`-`4` | タブ切り替え |
+| `m` / `M` | (URL ペイン) メソッド切り替え |
+| `Tab` / `Shift+Tab` | タブ切り替え (Request / Response ペイン) |
 | `?` | ヘルプ |
 | `Ctrl+G` / `:edit` (`:e`) | 選択中のテキスト欄 (URL / Params / Headers / Body) を `$EDITOR` で開き、保存して閉じると反映 (`u` で元に戻せる) |
 | `:config` | キーバインドの設定ファイルをエディタで開く |
@@ -110,6 +109,7 @@ Collection から `Ctrl+L` で戻ると、直前にいた右側のペインに�
 | `v` / `V` | Visual モード (文字単位 / 行単位) で選択。`y` でクリップボードにコピー |
 | `u` | 元に戻す (Insert 1 回分をまとめて戻す) |
 | `Ctrl+G` (Normal 中) / `:edit` | 欄の内容を `$EDITOR` で開く。保存して閉じると反映 (`u` で編集前に戻せる)。Body は中身に応じて `.json` / `.html` / `.xml` の一時ファイルになるのでハイライトが効く |
+| `Tab` (Insert 中) | 半角スペース 2 つを挿入 (Params / Headers / Body のみ) |
 | `Ctrl+W` / `Ctrl+H` (Insert 中) | 直前の単語 / 1 文字を削除 |
 | `Ctrl+A` / `Ctrl+E` / `Ctrl+K` / `Ctrl+U` (Insert 中) | 行頭 / 行末 / 行末まで削除 / 全消去 |
 
@@ -147,7 +147,7 @@ URL / Params / Headers / Body に加えて、編集できない cURL タブと R
 | `Ctrl+E` / `Ctrl+Y` | (Response) 1 行スクロール |
 | `Ctrl+D` / `Ctrl+U`, `Ctrl+F` / `Ctrl+B` | (Response) 半ページ / 1 ページ送り |
 | `j` / `k`, `gg` / `G` | (Preview タブ) スクロール、先頭 / 末尾 |
-| `1` / `2` / `3`, `H` / `L` | (Response) Body / Headers / Preview タブ (Preview は HTML のときだけ) |
+| `Tab` / `Shift+Tab` | (Response) Body / Headers / Preview タブ切り替え (Preview は HTML のときだけ) |
 | `+` / `-` / `0` | (Preview タブ) 拡大 / 縮小 / 倍率リセット |
 
 入力途中のキー (`d`, `g`, `^W` など) はヘッダ行の右端に表示されます。`Esc` で取り消せます。

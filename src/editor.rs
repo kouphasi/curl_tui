@@ -153,6 +153,14 @@ impl TextEditor {
         self.col = 0;
     }
 
+    /// 複数行欄で半角スペース 2 つを挿入する。単一行欄では何もしない。
+    pub fn insert_tab(&mut self) {
+        if !self.multiline {
+            return;
+        }
+        self.insert_str("  ");
+    }
+
     pub fn backspace(&mut self) {
         if self.col > 0 {
             let line = &mut self.lines[self.row];
@@ -839,5 +847,19 @@ mod tests {
         assert_eq!(e.pos_at_visual(4, 3, 4), (2, 3));
         // 最終行より下は最終行
         assert_eq!(e.pos_at_visual(99, 0, 4), (2, 2));
+    }
+
+    #[test]
+    fn insert_tab_indents_only_multiline() {
+        let mut single = TextEditor::single_line("abc");
+        single.insert_tab();
+        assert_eq!(single.text(), "abc");
+
+        let mut multi = TextEditor::multi_line("{}");
+        multi.set_cursor(0, 1);
+        multi.insert_newline();
+        multi.insert_tab();
+        assert_eq!(multi.text(), "{\n  }");
+        assert_eq!(multi.cursor(), (1, 2));
     }
 }

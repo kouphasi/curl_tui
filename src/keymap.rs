@@ -142,6 +142,7 @@ commands! {
     EditorKillToLineEnd => "editor::KillToLineEnd", "Delete to the end of the line", "行末まで削除";
     EditorClear => "editor::Clear", "Clear all input", "入力内容をすべて消す";
     EditorNewline => "editor::Newline", "Insert a newline", "改行";
+    EditorInsertTab => "editor::InsertTab", "Insert 2 spaces (multi-line fields only)", "半角スペース 2 つを挿入 (複数行欄のみ)";
     EditorOpenExternal => "editor::OpenExternal", "Open the focused text field (URL / Params / Headers / Body) in $EDITOR and apply it when the editor closes (same as :edit)", "選択中のテキスト欄 (URL / Params / Headers / Body) を $EDITOR で開き、閉じたら反映する (:edit と同じ)";
 
     CommandCancel => "command::Cancel", "Close the command line", "コマンドラインを閉じる";
@@ -635,8 +636,6 @@ pub const DEFAULTS: &[(&str, &[(&str, Command)])] = &[
             ("q", Command::AppQuit),
             ("?", Command::AppShowHelp),
             (":", Command::AppOpenCommandLine),
-            ("tab", Command::PaneFocusNext),
-            ("shift-tab", Command::PaneFocusPrev),
             ("ctrl-h", Command::PaneFocusLeft),
             ("ctrl-j", Command::PaneFocusDown),
             ("ctrl-k", Command::PaneFocusUp),
@@ -659,17 +658,18 @@ pub const DEFAULTS: &[(&str, &[(&str, Command)])] = &[
             ("ctrl-w t", Command::PaneFocusCollection),
             ("ctrl-w b", Command::PaneFocusResponse),
             ("ctrl-w z", Command::PaneToggleZoom),
+        ],
+    ),
+    (
+        "Normal && Url",
+        &[
             ("m", Command::RequestNextMethod),
             ("shift-m", Command::RequestPrevMethod),
-            ("shift-l", Command::TabNext),
-            ("shift-h", Command::TabPrev),
-            ("g t", Command::TabNext),
-            ("g shift-t", Command::TabPrev),
-            ("1", Command::TabSelect1),
-            ("2", Command::TabSelect2),
-            ("3", Command::TabSelect3),
-            ("4", Command::TabSelect4),
         ],
+    ),
+    (
+        "Normal && (Request || Response)",
+        &[("tab", Command::TabNext), ("shift-tab", Command::TabPrev)],
     ),
     (
         "Normal && Collection",
@@ -872,7 +872,7 @@ pub const DEFAULTS: &[(&str, &[(&str, Command)])] = &[
         "Insert",
         &[
             ("escape", Command::VimNormalMode),
-            ("tab", Command::PaneFocusNext),
+            ("tab", Command::EditorInsertTab),
         ],
     ),
     ("Insert && Url", &[("enter", Command::VimNormalMode)]),
@@ -1105,7 +1105,10 @@ mod tests {
     fn lookup_defaults() {
         let km = Keymap::default();
         let normal = ContextSet::default().with(Ctx::Normal);
-        let editor = normal.with(Ctx::Url).with(Ctx::Editor);
+        let url = normal.with(Ctx::Url).with(Ctx::Editor);
+        let request = normal.with(Ctx::Request).with(Ctx::Editor);
+        let response = normal.with(Ctx::Response);
+        let collection = normal.with(Ctx::Collection);
         assert_eq!(
             km.lookup(normal, &keys("q")),
             found(Command::AppQuit, false)
@@ -1114,18 +1117,46 @@ mod tests {
             km.lookup(normal, &keys("ctrl-c")),
             found(Command::AppQuit, true)
         );
-        assert_eq!(km.lookup(normal, &keys("g")), Lookup::Pending);
-        assert_eq!(km.lookup(normal, &keys("g g")), Lookup::None);
+        assert_eq!(km.lookup(normal, &keys("g")), Lookup::None);
+        assert_eq!(km.lookup(url, &keys("g")), Lookup::Pending);
         assert_eq!(
-            km.lookup(editor, &keys("g g")),
+            km.lookup(url, &keys("g g")),
             found(Command::VimMoveToTop, false)
         );
         assert_eq!(km.lookup(normal, &keys("x")), Lookup::None);
+        // タブ移動は Request / Response の Tab / Shift+Tab のみ
+        assert_eq!(
+            km.lookup(request, &keys("tab")),
+            found(Command::TabNext, false)
+        );
+        assert_eq!(
+            km.lookup(response, &keys("shift-tab")),
+            found(Command::TabPrev, false)
+        );
+        assert_eq!(km.lookup(url, &keys("tab")), Lookup::None);
+        assert_eq!(km.lookup(collection, &keys("tab")), Lookup::None);
+        assert_eq!(km.lookup(request, &keys("shift-l")), Lookup::None);
+        assert_eq!(km.lookup(request, &keys("1")), Lookup::None);
+        // メソッド変更は URL ペイン限定
+        assert_eq!(
+            km.lookup(url, &keys("m")),
+            found(Command::RequestNextMethod, false)
+        );
+        assert_eq!(
+            km.lookup(url, &keys("shift-m")),
+            found(Command::RequestPrevMethod, false)
+        );
+        assert_eq!(km.lookup(request, &keys("m")), Lookup::None);
+        assert_eq!(km.lookup(collection, &keys("m")), Lookup::None);
         // 修飾キーだけ違う特殊キーは、修飾キーなしとして扱う
         let insert = ContextSet::default().with(Ctx::Insert).with(Ctx::TextInput);
         assert_eq!(
             km.lookup(insert, &keys("shift-enter")),
             found(Command::EditorNewline, false)
+        );
+        assert_eq!(
+            km.lookup(insert, &keys("tab")),
+            found(Command::EditorInsertTab, false)
         );
         assert_eq!(km.lookup(insert, &keys("shift-tab")), Lookup::None);
     }

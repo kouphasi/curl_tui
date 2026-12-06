@@ -1561,7 +1561,8 @@ impl App {
             | C::EditorMoveToLineEnd
             | C::EditorKillToLineEnd
             | C::EditorClear
-            | C::EditorNewline => self.run_input(command),
+            | C::EditorNewline
+            | C::EditorInsertTab => self.run_input(command),
 
             C::CommandCancel => {
                 if self.mode == Mode::Command {
@@ -1692,6 +1693,7 @@ impl App {
             C::EditorKillToLineEnd => ed.kill_to_end(),
             C::EditorClear => ed.clear(),
             C::EditorNewline => ed.insert_newline(),
+            C::EditorInsertTab => ed.insert_tab(),
             _ => {}
         }
     }
@@ -2426,22 +2428,58 @@ mod tests {
         app.handle_key(key(KeyCode::Char('z')));
         assert!(app.zoomed);
         // 全画面のままペインを移動できる
-        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(ctrl('j'));
         assert_eq!(app.focus, Focus::Request);
         assert!(app.zoomed);
     }
 
     #[test]
-    fn tab_cycles_focus() {
+    fn ctrl_w_cycles_focus_and_tab_does_not() {
         let mut app = App::new(vec![]);
+        // Tab / Shift+Tab ではペイン移動しない
         app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.focus, Focus::Request);
-        app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.focus, Focus::Response);
-        app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.focus, Focus::Collection);
+        assert_eq!(app.focus, Focus::Url);
         app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.focus, Focus::Url);
+
+        app.handle_key(ctrl('w'));
+        app.handle_key(key(KeyCode::Char('w')));
+        assert_eq!(app.focus, Focus::Request);
+        app.handle_key(ctrl('w'));
+        app.handle_key(key(KeyCode::Char('w')));
         assert_eq!(app.focus, Focus::Response);
+        app.handle_key(ctrl('w'));
+        app.handle_key(key(KeyCode::Char('w')));
+        assert_eq!(app.focus, Focus::Collection);
+        app.handle_key(ctrl('w'));
+        app.handle_key(key(KeyCode::Char('W')));
+        assert_eq!(app.focus, Focus::Response);
+    }
+
+    #[test]
+    fn insert_tab_indents_multiline_without_changing_pane() {
+        let mut app = App::new(vec![]);
+        // URL (単一行) の Insert 中に Tab を押してもペイン移動せず、文字も入らない
+        app.handle_key(key(KeyCode::Char('A')));
+        assert_eq!(app.mode, Mode::Editing);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.focus, Focus::Url);
+        assert_eq!(app.mode, Mode::Editing);
+        assert_eq!(app.url.text(), "https://httpbin.org/get");
+        app.handle_key(key(KeyCode::Esc));
+
+        // Request Body (複数行) の Insert 中に Tab を押すと半角スペース 2 つを挿入する
+        app.handle_key(ctrl('j'));
+        app.request_tab = RequestTab::Body;
+        app.handle_key(key(KeyCode::Char('i')));
+        app.handle_key(key(KeyCode::Tab));
+        type_str(&mut app, "\"a\": 1");
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.focus, Focus::Request);
+        assert_eq!(app.body.text(), "  \"a\": 1");
+        // Undo で Insert 1 回分まとめて戻る
+        app.handle_key(key(KeyCode::Char('u')));
+        assert_eq!(app.body.text(), "");
     }
 
     #[test]
@@ -2491,8 +2529,8 @@ mod tests {
     #[test]
     fn editing_headers_and_body_via_tabs() {
         let mut app = App::new(vec![]);
-        app.handle_key(key(KeyCode::Tab)); // Request
-        app.handle_key(key(KeyCode::Char('2'))); // Headers
+        app.handle_key(ctrl('j')); // Request
+        app.handle_key(key(KeyCode::Tab)); // Headers
         assert_eq!(app.request_tab, RequestTab::Headers);
         app.handle_key(key(KeyCode::Char('i')));
         type_str(&mut app, "Content-Type: application/json");
@@ -2500,7 +2538,7 @@ mod tests {
         type_str(&mut app, "# X-Off: 1");
         app.handle_key(key(KeyCode::Esc));
 
-        app.handle_key(key(KeyCode::Char('L'))); // Body
+        app.handle_key(key(KeyCode::Tab)); // Body
         assert_eq!(app.request_tab, RequestTab::Body);
         app.handle_key(key(KeyCode::Enter));
         type_str(&mut app, "{\"a\":1}");
@@ -2522,7 +2560,7 @@ mod tests {
     fn curl_tab_is_not_editable() {
         let mut app = App::new(vec![]);
         app.focus = Focus::Request;
-        app.handle_key(key(KeyCode::Char('4')));
+        app.handle_key(key(KeyCode::BackTab));
         assert_eq!(app.request_tab, RequestTab::Curl);
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.mode, Mode::Normal);
@@ -2532,16 +2570,19 @@ mod tests {
     fn request_tabs_wrap_around() {
         let mut app = App::new(vec![]);
         app.focus = Focus::Request;
-        app.handle_key(key(KeyCode::Char('H')));
+        app.handle_key(key(KeyCode::BackTab));
         assert_eq!(app.request_tab, RequestTab::Curl);
-        app.handle_key(key(KeyCode::Char('L')));
+        app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.request_tab, RequestTab::Params);
-        app.handle_key(key(KeyCode::Char('g')));
-        app.handle_key(key(KeyCode::Char('t')));
+        app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.request_tab, RequestTab::Headers);
-        app.handle_key(key(KeyCode::Char('g')));
-        app.handle_key(key(KeyCode::Char('T')));
+        app.handle_key(key(KeyCode::BackTab));
         assert_eq!(app.request_tab, RequestTab::Params);
+        // H / L / gt / gT / 1-4 は既定ではタブを切り替えない
+        for keys in ["H", "L", "gt", "gT", "2", "3", "4"] {
+            type_str(&mut app, keys);
+            assert_eq!(app.request_tab, RequestTab::Params, "{keys}");
+        }
     }
 
     #[test]
@@ -2643,21 +2684,20 @@ mod tests {
     fn preview_tab_only_for_html() {
         let mut app = App::new(vec![]);
         app.focus = Focus::Response;
-        // JSON では Preview タブは選べない
+        // JSON では Preview タブは選べない (Body <-> Headers の 2 つ)
         app.set_response(Ok(sample_response("{}")));
-        app.handle_key(key(KeyCode::Char('3')));
-        assert_eq!(app.response_tab, ResponseTab::Body);
-        app.handle_key(key(KeyCode::Char('L')));
-        app.handle_key(key(KeyCode::Char('L')));
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.response_tab, ResponseTab::Headers);
+        app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.response_tab, ResponseTab::Body);
 
-        // HTML なら選べる
+        // HTML なら選べる (Body -> Headers -> Preview)
         app.set_response(Ok(html_response()));
-        app.handle_key(key(KeyCode::Char('3')));
+        app.handle_key(key(KeyCode::BackTab));
         assert_eq!(app.response_tab, ResponseTab::Preview);
-        app.handle_key(key(KeyCode::Char('L')));
+        app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.response_tab, ResponseTab::Body);
-        app.handle_key(key(KeyCode::Char('H')));
+        app.handle_key(key(KeyCode::BackTab));
         assert_eq!(app.response_tab, ResponseTab::Preview);
 
         // 次のレスポンスが JSON なら Body に戻る
@@ -2673,7 +2713,7 @@ mod tests {
         let mut app = App::new(vec![]);
         app.focus = Focus::Response;
         app.set_response(Ok(html_response()));
-        app.handle_key(key(KeyCode::Char('3')));
+        app.handle_key(key(KeyCode::BackTab));
         app.response_height.set(10);
         app.preview = PreviewState::Ready { cols: 80, rows: 25 };
         app.handle_key(key(KeyCode::Char('G')));
@@ -2691,7 +2731,7 @@ mod tests {
         app.handle_key(key(KeyCode::Char('+')));
         assert_eq!(app.preview_zoom, 100);
 
-        app.handle_key(key(KeyCode::Char('3')));
+        app.handle_key(key(KeyCode::BackTab));
         app.preview = PreviewState::Ready { cols: 80, rows: 25 };
         app.response_scroll = 5;
         let generation = app.preview_generation;
@@ -2739,7 +2779,7 @@ mod tests {
         app.handle_key(key(KeyCode::Char('G')));
         app.handle_key(key(KeyCode::Char('k')));
         assert_eq!(app.response_scroll, 1);
-        app.handle_key(key(KeyCode::Char('L')));
+        app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.response_tab, ResponseTab::Headers);
         assert_eq!(app.response_scroll, 0);
     }
@@ -2776,13 +2816,21 @@ mod tests {
     }
 
     #[test]
-    fn method_cycles_from_url_focus() {
+    fn method_cycles_only_from_url_focus() {
         let mut app = App::new(vec![]);
         app.handle_key(key(KeyCode::Char('m')));
         assert_eq!(app.method, HttpMethod::Post);
         app.handle_key(key(KeyCode::Char('M')));
         app.handle_key(key(KeyCode::Char('M')));
         assert_eq!(app.method, HttpMethod::Options);
+
+        // URL 以外のペインでは m / M はメソッドを変えない
+        for focus in [Focus::Collection, Focus::Request, Focus::Response] {
+            app.focus = focus;
+            app.handle_key(key(KeyCode::Char('m')));
+            app.handle_key(key(KeyCode::Char('M')));
+            assert_eq!(app.method, HttpMethod::Options, "{focus:?}");
+        }
     }
 
     #[test]
@@ -3389,7 +3437,7 @@ mod tests {
         assert_eq!(app.mode, Mode::Normal);
 
         // Headers タブ: yy / yw などのヤンクもクリップボードに入る
-        app.handle_key(key(KeyCode::Char('L')));
+        app.handle_key(key(KeyCode::Tab));
         type_str(&mut app, "y");
         let action = app.handle_key(key(KeyCode::Char('y')));
         assert_eq!(copied(action), "content-type: application/json");
@@ -3405,13 +3453,17 @@ mod tests {
         let curl = app.curl_view.text();
         assert!(curl.contains("'https://httpbin.org/get'"));
 
-        for (focus, tab) in [
-            (Focus::Response, '1'),
-            (Focus::Response, '2'),
-            (Focus::Request, '4'),
+        for (focus, setup) in [
+            (Focus::Response, ResponseTab::Body as u8),
+            (Focus::Response, ResponseTab::Headers as u8),
+            (Focus::Request, 2),
         ] {
             app.focus = focus;
-            app.handle_key(key(KeyCode::Char(tab)));
+            match (focus, setup) {
+                (Focus::Response, 0) => app.response_tab = ResponseTab::Body,
+                (Focus::Response, _) => app.response_tab = ResponseTab::Headers,
+                _ => app.request_tab = RequestTab::Curl,
+            }
             // Normal モードの編集キー、Visual モード中の編集キーのどちらも効かない
             for keys in [
                 "x", "X", "dd", "dw", "D", "cc", "cw", "C", "s", "S", "rZ", "p", "P",
@@ -3450,7 +3502,8 @@ mod tests {
             ..Default::default()
         }]);
         app.focus = Focus::Request;
-        app.handle_key(key(KeyCode::Char('4')));
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.request_tab, RequestTab::Curl);
         let curl = curl::to_curl(&app.current_request());
         assert!(curl.lines().count() > 1);
         type_str(&mut app, "ggVG");
@@ -3459,6 +3512,7 @@ mod tests {
 
         // リクエストが変わると表示も追従し、カーソルは先頭に戻る
         type_str(&mut app, "G");
+        app.handle_key(ctrl('k')); // URL ペインでメソッドを変更
         app.handle_key(key(KeyCode::Char('m')));
         assert!(app.curl_view.text().contains("-X POST"));
         assert_eq!(app.curl_view.cursor(), (0, 0));
