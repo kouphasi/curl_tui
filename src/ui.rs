@@ -175,7 +175,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         ],
         (_, Focus::Request) if editor_focused => &[
             ("i/a/o", "Insert", "挿入"),
-            ("Ctrl+G", "Edit in $EDITOR", "$EDITOR で編集"),
+            ("Ctrl+G", "$EDITOR", "$EDITOR"),
             ("dd/x/p/u", "Edit", "編集"),
             ("Tab/S-Tab", "Tabs", "タブ"),
             ("Ctrl+R", "Send", "送信"),
@@ -207,6 +207,15 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     let mut spans = Vec::new();
     let common = [
         ("Ctrl+HJKL", "Panes", "ペイン移動"),
+        (
+            "Shift+Esc",
+            if app.zoomed { "Unzoom" } else { "Zoom" },
+            if app.zoomed {
+                "全画面解除"
+            } else {
+                "全画面"
+            },
+        ),
         ("?", "Help", "ヘルプ"),
         (":q", "Quit", "終了"),
     ];
@@ -961,10 +970,18 @@ mod tests {
     #[test]
     fn zoom_shows_only_focused_pane() {
         let mut app = App::new(vec![]);
+        assert!(
+            render(&app)
+                .lines()
+                .last()
+                .unwrap()
+                .contains("Shift+Esc Zoom")
+        );
         app.zoomed = true;
         app.focus = Focus::Response;
         let screen = render(&app);
         assert!(screen.contains("ZOOM"));
+        assert!(screen.lines().last().unwrap().contains("Shift+Esc Unzoom"));
         assert!(screen.contains("Response"));
         for hidden in ["Collection", "Method", "Request "] {
             assert!(!screen.contains(hidden), "{hidden} が表示されている");
