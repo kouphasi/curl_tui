@@ -324,6 +324,9 @@ pub struct App {
     pub method: HttpMethod,
     pub url: TextEditor,
     pub params: TextEditor,
+    /// 前回同期した時点の URL / Params テキスト (どちらが編集されたかを判定する)
+    last_synced_url: String,
+    last_synced_params: String,
     pub headers: TextEditor,
     pub body: TextEditor,
     pub rename: TextEditor,
@@ -416,6 +419,8 @@ impl App {
             method: HttpMethod::Get,
             url: TextEditor::single_line(""),
             params: TextEditor::multi_line(""),
+            last_synced_url: String::new(),
+            last_synced_params: String::new(),
             headers: TextEditor::multi_line(""),
             body: TextEditor::multi_line(""),
             rename: TextEditor::single_line(""),
@@ -470,15 +475,49 @@ impl App {
         Request {
             name: self.collection[self.selected].name.clone(),
             method: self.method,
-            url: self.url.text().trim().to_string(),
+            url: model::strip_url_query(self.url.text().trim()),
             params: model::parse_params(&self.params.text()),
             headers: model::parse_headers(&self.headers.text()),
             body: self.body.text(),
         }
     }
 
+    /// URL 欄と Params 欄のクエリパラメータを双方向に同期する。
+    fn sync_url_params(&mut self) {
+        let url_now = self.url.text();
+        let params_now = self.params.text();
+        let url_changed = url_now != self.last_synced_url;
+        let params_changed = params_now != self.last_synced_params;
+
+        if url_changed && !params_changed {
+            let (_, query, _) = model::split_url_query(&url_now);
+            if let Some(new_params) = model::merge_query_into_params_text(&params_now, query) {
+                self.params.set_text(&new_params);
+                self.params.clamp_normal();
+            }
+        } else if params_changed && !url_changed {
+            let before_enabled: Vec<_> = model::parse_params(&self.last_synced_params)
+                .into_iter()
+                .filter(|p| p.enabled)
+                .collect();
+            let parsed = model::parse_params(&params_now);
+            let after_enabled: Vec<_> = parsed.iter().filter(|p| p.enabled).cloned().collect();
+            if before_enabled != after_enabled {
+                let new_url = model::compose_url(&url_now, &parsed);
+                if new_url != url_now {
+                    self.url.set_text(&new_url);
+                    self.url.clamp_normal();
+                }
+            }
+        }
+
+        self.last_synced_url = self.url.text();
+        self.last_synced_params = self.params.text();
+    }
+
     /// エディタの内容をコレクションに書き戻す。
     pub fn commit(&mut self) {
+        self.sync_url_params();
         let req = self.current_request();
         self.collection[self.selected] = req;
     }
@@ -486,8 +525,12 @@ impl App {
     fn load_selected(&mut self) {
         let req = self.collection[self.selected].clone();
         self.method = req.method;
-        self.url.set_text(&req.url);
-        self.params.set_text(&model::params_to_text(&req.params));
+        let (base, url_query, fragment) = model::split_url_query(&req.url);
+        let mut merged_params = url_query.map(model::parse_query).unwrap_or_default();
+        merged_params.extend(req.params);
+        let composed_url = model::compose_url(&format!("{base}{fragment}"), &merged_params);
+        self.url.set_text(&composed_url);
+        self.params.set_text(&model::params_to_text(&merged_params));
         self.headers.set_text(&model::headers_to_text(&req.headers));
         self.body.set_text(&req.body);
         for ed in [
@@ -498,6 +541,8 @@ impl App {
         ] {
             ed.clamp_normal();
         }
+        self.last_synced_url = self.url.text();
+        self.last_synced_params = self.params.text();
     }
 
     fn select(&mut self, index: usize) {
@@ -800,6 +845,7 @@ impl App {
                     Mode::Command => self.command.insert_str(&text),
                     _ => {}
                 }
+                self.sync_url_params();
                 self.sync_curl_view();
                 Action::None
             }
@@ -1224,6 +1270,7 @@ impl App {
                 return Action::None;
             };
             let action = self.process_key(q.event);
+            self.sync_url_params();
             self.sync_curl_view();
             let action = match (action, self.clipboard.take()) {
                 (Action::None, Some(text)) => Action::Copy(text),
@@ -1561,7 +1608,8 @@ impl App {
             | C::EditorMoveToLineEnd
             | C::EditorKillToLineEnd
             | C::EditorClear
-            | C::EditorNewline => self.run_input(command),
+            | C::EditorNewline
+            | C::EditorInsertTab => self.run_input(command),
 
             C::CommandCancel => {
                 if self.mode == Mode::Command {
@@ -1641,7 +1689,7 @@ impl App {
             "Sending {method} {url}…",
             "{method} {url} を送信中…",
             method = req.method,
-            url = req.url
+            url = self.url.text().trim()
         );
         Action::Send(req)
     }
@@ -1692,6 +1740,7 @@ impl App {
             C::EditorKillToLineEnd => ed.kill_to_end(),
             C::EditorClear => ed.clear(),
             C::EditorNewline => ed.insert_newline(),
+            C::EditorInsertTab => ed.insert_tab(),
             _ => {}
         }
     }
@@ -2426,22 +2475,58 @@ mod tests {
         app.handle_key(key(KeyCode::Char('z')));
         assert!(app.zoomed);
         // 全画面のままペインを移動できる
-        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(ctrl('j'));
         assert_eq!(app.focus, Focus::Request);
         assert!(app.zoomed);
     }
 
     #[test]
-    fn tab_cycles_focus() {
+    fn ctrl_w_cycles_focus_and_tab_does_not() {
         let mut app = App::new(vec![]);
+        // Tab / Shift+Tab ではペイン移動しない
         app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.focus, Focus::Request);
-        app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.focus, Focus::Response);
-        app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.focus, Focus::Collection);
+        assert_eq!(app.focus, Focus::Url);
         app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.focus, Focus::Url);
+
+        app.handle_key(ctrl('w'));
+        app.handle_key(key(KeyCode::Char('w')));
+        assert_eq!(app.focus, Focus::Request);
+        app.handle_key(ctrl('w'));
+        app.handle_key(key(KeyCode::Char('w')));
         assert_eq!(app.focus, Focus::Response);
+        app.handle_key(ctrl('w'));
+        app.handle_key(key(KeyCode::Char('w')));
+        assert_eq!(app.focus, Focus::Collection);
+        app.handle_key(ctrl('w'));
+        app.handle_key(key(KeyCode::Char('W')));
+        assert_eq!(app.focus, Focus::Response);
+    }
+
+    #[test]
+    fn insert_tab_indents_multiline_without_changing_pane() {
+        let mut app = App::new(vec![]);
+        // URL (単一行) の Insert 中に Tab を押してもペイン移動せず、文字も入らない
+        app.handle_key(key(KeyCode::Char('A')));
+        assert_eq!(app.mode, Mode::Editing);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.focus, Focus::Url);
+        assert_eq!(app.mode, Mode::Editing);
+        assert_eq!(app.url.text(), "https://httpbin.org/get");
+        app.handle_key(key(KeyCode::Esc));
+
+        // Request Body (複数行) の Insert 中に Tab を押すと半角スペース 2 つを挿入する
+        app.handle_key(ctrl('j'));
+        app.request_tab = RequestTab::Body;
+        app.handle_key(key(KeyCode::Char('i')));
+        app.handle_key(key(KeyCode::Tab));
+        type_str(&mut app, "\"a\": 1");
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.focus, Focus::Request);
+        assert_eq!(app.body.text(), "  \"a\": 1");
+        // Undo で Insert 1 回分まとめて戻る
+        app.handle_key(key(KeyCode::Char('u')));
+        assert_eq!(app.body.text(), "");
     }
 
     #[test]
@@ -2491,8 +2576,8 @@ mod tests {
     #[test]
     fn editing_headers_and_body_via_tabs() {
         let mut app = App::new(vec![]);
-        app.handle_key(key(KeyCode::Tab)); // Request
-        app.handle_key(key(KeyCode::Char('2'))); // Headers
+        app.handle_key(ctrl('j')); // Request
+        app.handle_key(key(KeyCode::Tab)); // Headers
         assert_eq!(app.request_tab, RequestTab::Headers);
         app.handle_key(key(KeyCode::Char('i')));
         type_str(&mut app, "Content-Type: application/json");
@@ -2500,7 +2585,7 @@ mod tests {
         type_str(&mut app, "# X-Off: 1");
         app.handle_key(key(KeyCode::Esc));
 
-        app.handle_key(key(KeyCode::Char('L'))); // Body
+        app.handle_key(key(KeyCode::Tab)); // Body
         assert_eq!(app.request_tab, RequestTab::Body);
         app.handle_key(key(KeyCode::Enter));
         type_str(&mut app, "{\"a\":1}");
@@ -2522,7 +2607,7 @@ mod tests {
     fn curl_tab_is_not_editable() {
         let mut app = App::new(vec![]);
         app.focus = Focus::Request;
-        app.handle_key(key(KeyCode::Char('4')));
+        app.handle_key(key(KeyCode::BackTab));
         assert_eq!(app.request_tab, RequestTab::Curl);
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.mode, Mode::Normal);
@@ -2532,16 +2617,19 @@ mod tests {
     fn request_tabs_wrap_around() {
         let mut app = App::new(vec![]);
         app.focus = Focus::Request;
-        app.handle_key(key(KeyCode::Char('H')));
+        app.handle_key(key(KeyCode::BackTab));
         assert_eq!(app.request_tab, RequestTab::Curl);
-        app.handle_key(key(KeyCode::Char('L')));
+        app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.request_tab, RequestTab::Params);
-        app.handle_key(key(KeyCode::Char('g')));
-        app.handle_key(key(KeyCode::Char('t')));
+        app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.request_tab, RequestTab::Headers);
-        app.handle_key(key(KeyCode::Char('g')));
-        app.handle_key(key(KeyCode::Char('T')));
+        app.handle_key(key(KeyCode::BackTab));
         assert_eq!(app.request_tab, RequestTab::Params);
+        // H / L / gt / gT / 1-4 は既定ではタブを切り替えない
+        for keys in ["H", "L", "gt", "gT", "2", "3", "4"] {
+            type_str(&mut app, keys);
+            assert_eq!(app.request_tab, RequestTab::Params, "{keys}");
+        }
     }
 
     #[test]
@@ -2643,21 +2731,20 @@ mod tests {
     fn preview_tab_only_for_html() {
         let mut app = App::new(vec![]);
         app.focus = Focus::Response;
-        // JSON では Preview タブは選べない
+        // JSON では Preview タブは選べない (Body <-> Headers の 2 つ)
         app.set_response(Ok(sample_response("{}")));
-        app.handle_key(key(KeyCode::Char('3')));
-        assert_eq!(app.response_tab, ResponseTab::Body);
-        app.handle_key(key(KeyCode::Char('L')));
-        app.handle_key(key(KeyCode::Char('L')));
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.response_tab, ResponseTab::Headers);
+        app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.response_tab, ResponseTab::Body);
 
-        // HTML なら選べる
+        // HTML なら選べる (Body -> Headers -> Preview)
         app.set_response(Ok(html_response()));
-        app.handle_key(key(KeyCode::Char('3')));
+        app.handle_key(key(KeyCode::BackTab));
         assert_eq!(app.response_tab, ResponseTab::Preview);
-        app.handle_key(key(KeyCode::Char('L')));
+        app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.response_tab, ResponseTab::Body);
-        app.handle_key(key(KeyCode::Char('H')));
+        app.handle_key(key(KeyCode::BackTab));
         assert_eq!(app.response_tab, ResponseTab::Preview);
 
         // 次のレスポンスが JSON なら Body に戻る
@@ -2673,7 +2760,7 @@ mod tests {
         let mut app = App::new(vec![]);
         app.focus = Focus::Response;
         app.set_response(Ok(html_response()));
-        app.handle_key(key(KeyCode::Char('3')));
+        app.handle_key(key(KeyCode::BackTab));
         app.response_height.set(10);
         app.preview = PreviewState::Ready { cols: 80, rows: 25 };
         app.handle_key(key(KeyCode::Char('G')));
@@ -2691,7 +2778,7 @@ mod tests {
         app.handle_key(key(KeyCode::Char('+')));
         assert_eq!(app.preview_zoom, 100);
 
-        app.handle_key(key(KeyCode::Char('3')));
+        app.handle_key(key(KeyCode::BackTab));
         app.preview = PreviewState::Ready { cols: 80, rows: 25 };
         app.response_scroll = 5;
         let generation = app.preview_generation;
@@ -2739,7 +2826,7 @@ mod tests {
         app.handle_key(key(KeyCode::Char('G')));
         app.handle_key(key(KeyCode::Char('k')));
         assert_eq!(app.response_scroll, 1);
-        app.handle_key(key(KeyCode::Char('L')));
+        app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.response_tab, ResponseTab::Headers);
         assert_eq!(app.response_scroll, 0);
     }
@@ -2776,13 +2863,21 @@ mod tests {
     }
 
     #[test]
-    fn method_cycles_from_url_focus() {
+    fn method_cycles_only_from_url_focus() {
         let mut app = App::new(vec![]);
         app.handle_key(key(KeyCode::Char('m')));
         assert_eq!(app.method, HttpMethod::Post);
         app.handle_key(key(KeyCode::Char('M')));
         app.handle_key(key(KeyCode::Char('M')));
         assert_eq!(app.method, HttpMethod::Options);
+
+        // URL 以外のペインでは m / M はメソッドを変えない
+        for focus in [Focus::Collection, Focus::Request, Focus::Response] {
+            app.focus = focus;
+            app.handle_key(key(KeyCode::Char('m')));
+            app.handle_key(key(KeyCode::Char('M')));
+            assert_eq!(app.method, HttpMethod::Options, "{focus:?}");
+        }
     }
 
     #[test]
@@ -3389,7 +3484,7 @@ mod tests {
         assert_eq!(app.mode, Mode::Normal);
 
         // Headers タブ: yy / yw などのヤンクもクリップボードに入る
-        app.handle_key(key(KeyCode::Char('L')));
+        app.handle_key(key(KeyCode::Tab));
         type_str(&mut app, "y");
         let action = app.handle_key(key(KeyCode::Char('y')));
         assert_eq!(copied(action), "content-type: application/json");
@@ -3405,13 +3500,17 @@ mod tests {
         let curl = app.curl_view.text();
         assert!(curl.contains("'https://httpbin.org/get'"));
 
-        for (focus, tab) in [
-            (Focus::Response, '1'),
-            (Focus::Response, '2'),
-            (Focus::Request, '4'),
+        for (focus, setup) in [
+            (Focus::Response, ResponseTab::Body as u8),
+            (Focus::Response, ResponseTab::Headers as u8),
+            (Focus::Request, 2),
         ] {
             app.focus = focus;
-            app.handle_key(key(KeyCode::Char(tab)));
+            match (focus, setup) {
+                (Focus::Response, 0) => app.response_tab = ResponseTab::Body,
+                (Focus::Response, _) => app.response_tab = ResponseTab::Headers,
+                _ => app.request_tab = RequestTab::Curl,
+            }
             // Normal モードの編集キー、Visual モード中の編集キーのどちらも効かない
             for keys in [
                 "x", "X", "dd", "dw", "D", "cc", "cw", "C", "s", "S", "rZ", "p", "P",
@@ -3450,7 +3549,8 @@ mod tests {
             ..Default::default()
         }]);
         app.focus = Focus::Request;
-        app.handle_key(key(KeyCode::Char('4')));
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.request_tab, RequestTab::Curl);
         let curl = curl::to_curl(&app.current_request());
         assert!(curl.lines().count() > 1);
         type_str(&mut app, "ggVG");
@@ -3459,6 +3559,7 @@ mod tests {
 
         // リクエストが変わると表示も追従し、カーソルは先頭に戻る
         type_str(&mut app, "G");
+        app.handle_key(ctrl('k')); // URL ペインでメソッドを変更
         app.handle_key(key(KeyCode::Char('m')));
         assert!(app.curl_view.text().contains("-X POST"));
         assert_eq!(app.curl_view.cursor(), (0, 0));
@@ -3536,5 +3637,129 @@ mod tests {
         type_str(&mut app, "vexdpi");
         assert_eq!(app.mode, Mode::Visual);
         assert_eq!(app.response_body_view.text(), "hello world");
+    }
+
+    #[test]
+    fn params_edits_sync_to_url_and_support_toggle_and_undo() {
+        let mut app = App::new(vec![Request {
+            url: "https://example.com/search#top".into(),
+            ..Default::default()
+        }]);
+        app.handle_key(ctrl('j')); // Request (Params)
+        assert_eq!(app.request_tab, RequestTab::Params);
+        app.handle_key(key(KeyCode::Char('i')));
+        type_str(&mut app, "q=hello world");
+        app.handle_key(key(KeyCode::Enter));
+        type_str(&mut app, "lang=日本");
+        app.handle_key(key(KeyCode::Esc));
+
+        assert_eq!(
+            app.url.text(),
+            "https://example.com/search?q=hello+world&lang=%E6%97%A5%E6%9C%AC#top"
+        );
+        assert!(
+            app.curl_view
+                .text()
+                .contains("https://example.com/search?q=hello+world&lang=%E6%97%A5%E6%9C%AC#top")
+        );
+
+        // 先頭に # を付けて 2 行目を無効化すると URL からも外れる
+        app.handle_key(key(KeyCode::Char('I')));
+        type_str(&mut app, "# ");
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(
+            app.url.text(),
+            "https://example.com/search?q=hello+world#top"
+        );
+
+        // Undo で 2 行目の有効化が戻り、URL にも戻る
+        app.handle_key(key(KeyCode::Char('u')));
+        assert_eq!(
+            app.url.text(),
+            "https://example.com/search?q=hello+world&lang=%E6%97%A5%E6%9C%AC#top"
+        );
+
+        // 送信・保存される Request はクエリを重複させない
+        let Action::Send(req) = app.handle_key(ctrl('r')) else {
+            panic!("expected Send");
+        };
+        assert_eq!(req.url, "https://example.com/search#top");
+        assert_eq!(
+            req.full_url().unwrap().as_str(),
+            "https://example.com/search?q=hello+world&lang=%E6%97%A5%E6%9C%AC#top"
+        );
+        assert!(app.status.contains("q=hello+world"), "{}", app.status);
+    }
+
+    #[test]
+    fn url_edits_and_paste_sync_to_params_preserving_disabled_lines() {
+        let mut app = App::new(vec![Request {
+            url: "https://example.com/search".into(),
+            params: vec![KeyValue::new("q", "rust"), KeyValue::disabled("page", "2")],
+            ..Default::default()
+        }]);
+        // 読み込み時点で URL 欄にも有効な Params が反映されている
+        assert_eq!(app.url.text(), "https://example.com/search?q=rust");
+        assert_eq!(app.params.text(), "q=rust\n# page=2");
+
+        // URL 欄にクエリを追記すると Params 欄にもリアルタイム反映され、# page=2 は残る
+        app.handle_key(key(KeyCode::Char('A')));
+        type_str(&mut app, "&lang=%E6%97%A5%E6%9C%AC");
+        assert_eq!(app.params.text(), "q=rust\n# page=2\nlang=日本");
+        app.handle_key(key(KeyCode::Esc));
+
+        // ベース URL だけ編集しても Params 欄の空行や書式を壊さない
+        app.params.set_text("q = rust\n\n# page=2\nlang=日本");
+        app.last_synced_params = app.params.text();
+        app.handle_key(key(KeyCode::Char('0')));
+        app.handle_key(key(KeyCode::Char('c')));
+        app.handle_key(key(KeyCode::Char('w')));
+        type_str(&mut app, "http");
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.params.text(), "q = rust\n\n# page=2\nlang=日本");
+
+        // ブラケットペーストで URL を丸ごと差し替えると Params 欄に展開される
+        app.handle_key(key(KeyCode::Char('A')));
+        app.handle_key(ctrl('u'));
+        assert_eq!(app.params.text(), "# page=2");
+        app.handle_event(Event::Paste(
+            "https://api.example.com/v2?a=1&b=hello%20world".into(),
+        ));
+        assert_eq!(app.params.text(), "# page=2\na=1\nb=hello world");
+        app.handle_key(key(KeyCode::Esc));
+
+        // Undo でペースト前に戻り、Params 欄も追従する
+        app.handle_key(key(KeyCode::Char('u')));
+        assert_eq!(app.params.text(), "# page=2\nq=rust\nlang=日本");
+    }
+
+    #[test]
+    fn load_selected_and_external_edit_sync_url_and_params() {
+        // 既存データに URL クエリと Params の両方がある場合も統合して重複させない
+        let mut app = App::new(vec![Request {
+            url: "https://example.com/search?x=1".into(),
+            params: vec![KeyValue::new("q", "rust"), KeyValue::disabled("off", "1")],
+            ..Default::default()
+        }]);
+        assert_eq!(app.url.text(), "https://example.com/search?x=1&q=rust");
+        assert_eq!(app.params.text(), "x=1\nq=rust\n# off=1");
+        assert_eq!(
+            app.current_request().full_url().unwrap().as_str(),
+            "https://example.com/search?x=1&q=rust"
+        );
+
+        // 外部エディタで URL を更新すると Params にも反映される
+        app.apply_external_edit(TextField::Url, "https://example.com/search?k=v\n");
+        assert_eq!(app.params.text(), "k=v\n# off=1");
+        assert_eq!(app.collection[0].url, "https://example.com/search");
+        assert_eq!(app.collection[0].params.len(), 2);
+
+        // 外部エディタで Params を更新すると URL にも反映される
+        app.apply_external_edit(TextField::Params, "k=v2\n# off=1\nextra=3\n");
+        assert_eq!(app.url.text(), "https://example.com/search?k=v2&extra=3");
+        assert_eq!(
+            app.collection[0].full_url().unwrap().as_str(),
+            "https://example.com/search?k=v2&extra=3"
+        );
     }
 }

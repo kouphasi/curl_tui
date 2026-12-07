@@ -175,15 +175,15 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         ],
         (_, Focus::Request) if editor_focused => &[
             ("i/a/o", "Insert", "挿入"),
-            ("Ctrl+G", "Edit in $EDITOR", "$EDITOR で編集"),
+            ("Ctrl+G", "$EDITOR", "$EDITOR"),
             ("dd/x/p/u", "Edit", "編集"),
-            ("H/L", "Tabs", "タブ"),
+            ("Tab/S-Tab", "Tabs", "タブ"),
             ("Ctrl+R", "Send", "送信"),
         ],
         (_, Focus::Request) => &[
             ("v/V", "Select", "選択"),
             ("y", "Copy", "コピー"),
-            ("H/L,1-4", "Tabs", "タブ"),
+            ("Tab/S-Tab", "Tabs", "タブ"),
             ("Ctrl+R", "Send", "送信"),
         ],
         (_, Focus::Response)
@@ -193,7 +193,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
                 ("j/k", "Scroll", "スクロール"),
                 ("+/-/0", "Zoom in/out/reset", "拡大/縮小/リセット"),
                 ("gg/G", "Top/Bottom", "先頭/末尾"),
-                ("H/L", "Tabs", "タブ"),
+                ("Tab/S-Tab", "Tabs", "タブ"),
             ]
         }
         (_, Focus::Response) => &[
@@ -201,12 +201,21 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("v/V", "Select", "選択"),
             ("y", "Copy", "コピー"),
             ("Ctrl+D/U", "Half page", "半ページ"),
-            ("H/L", "Tabs", "タブ"),
+            ("Tab/S-Tab", "Tabs", "タブ"),
         ],
     };
     let mut spans = Vec::new();
     let common = [
         ("Ctrl+HJKL", "Panes", "ペイン移動"),
+        (
+            "Shift+Esc",
+            if app.zoomed { "Unzoom" } else { "Zoom" },
+            if app.zoomed {
+                "全画面解除"
+            } else {
+                "全画面"
+            },
+        ),
         ("?", "Help", "ヘルプ"),
         (":q", "Quit", "終了"),
     ];
@@ -741,12 +750,17 @@ fn draw_help(frame: &mut Frame) {
             "Save / quit / save and quit",
             "保存 / 終了 / 保存して終了",
         ),
-        ("m / M", "", "Switch the HTTP method", "メソッド切り替え"),
         (
-            "H / L, gt / gT",
+            "m / M",
             "",
-            "Switch tabs (1-4 to select directly)",
-            "タブ切り替え (1-4 で直接選択)",
+            "(URL) Switch the HTTP method",
+            "(URL) メソッド切り替え",
+        ),
+        (
+            "Tab / Shift+Tab",
+            "",
+            "Switch tabs (Request / Response)",
+            "タブ切り替え (Request / Response)",
         ),
         (
             "h j k l w b e",
@@ -803,9 +817,9 @@ fn draw_help(frame: &mut Frame) {
             "レスポンスのページ送り",
         ),
         (
-            "3 (Response)",
+            "Preview (Response)",
             "",
-            "HTML preview (kitty-compatible terminals)",
+            "HTML preview tab (kitty-compatible terminals)",
             "HTML のプレビュー (kitty 対応端末)",
         ),
         (
@@ -819,6 +833,12 @@ fn draw_help(frame: &mut Frame) {
             "",
             "(Collection) New / delete / yank / paste / rename",
             "(Collection) 新規 / 削除 / ヤンク / 貼付 / 名前変更",
+        ),
+        (
+            "Tab",
+            "",
+            "(Insert) Insert 2 spaces (multi-line fields)",
+            "(Insert) 半角スペース 2 つを挿入 (複数行欄)",
         ),
         (
             "Ctrl+W / Ctrl+H",
@@ -950,10 +970,18 @@ mod tests {
     #[test]
     fn zoom_shows_only_focused_pane() {
         let mut app = App::new(vec![]);
+        assert!(
+            render(&app)
+                .lines()
+                .last()
+                .unwrap()
+                .contains("Shift+Esc Zoom")
+        );
         app.zoomed = true;
         app.focus = Focus::Response;
         let screen = render(&app);
         assert!(screen.contains("ZOOM"));
+        assert!(screen.lines().last().unwrap().contains("Shift+Esc Unzoom"));
         assert!(screen.contains("Response"));
         for hidden in ["Collection", "Method", "Request "] {
             assert!(!screen.contains(hidden), "{hidden} が表示されている");
@@ -1063,7 +1091,7 @@ mod tests {
 
         app.focus = Focus::Response;
         app.handle_key(crossterm::event::KeyEvent::from(
-            crossterm::event::KeyCode::Char('3'),
+            crossterm::event::KeyCode::BackTab,
         ));
         assert!(render(&app).contains("Rendering in the browser"));
         assert!(app.preview_area.get().is_some());

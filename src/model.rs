@@ -152,6 +152,105 @@ impl Request {
     }
 }
 
+/// URL 文字列を `(クエリより前, クエリ文字列, フラグメント)` に分ける。
+/// `?` が無ければクエリは `None`、`#` が無ければフラグメントは `""`。
+pub fn split_url_query(url: &str) -> (&str, Option<&str>, &str) {
+    let (before_frag, fragment) = match url.find('#') {
+        Some(i) => (&url[..i], &url[i..]),
+        None => (url, ""),
+    };
+    match before_frag.find('?') {
+        Some(q) => (&before_frag[..q], Some(&before_frag[q + 1..]), fragment),
+        None => (before_frag, None, fragment),
+    }
+}
+
+/// URL 文字列からクエリ部分 (`?...`) だけを取り除く (フラグメント `#...` は残す)。
+pub fn strip_url_query(url: &str) -> String {
+    let (base, _, fragment) = split_url_query(url);
+    format!("{base}{fragment}")
+}
+
+/// 有効なパラメータを `application/x-www-form-urlencoded` 形式のクエリ文字列にする。
+pub fn encode_query(params: &[KeyValue]) -> String {
+    let enabled: Vec<_> = params
+        .iter()
+        .filter(|p| p.enabled && !p.key.is_empty())
+        .collect();
+    if enabled.is_empty() {
+        return String::new();
+    }
+    let mut dummy = reqwest::Url::parse("http://x/").expect("valid dummy url");
+    {
+        let mut pairs = dummy.query_pairs_mut();
+        for p in enabled {
+            pairs.append_pair(&p.key, &p.value);
+        }
+    }
+    dummy.query().unwrap_or("").to_string()
+}
+
+/// クエリ文字列 (`?` は含めない) をデコードしてパラメータ一覧にする。空キーは無視する。
+pub fn parse_query(query: &str) -> Vec<KeyValue> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut dummy = reqwest::Url::parse("http://x/").expect("valid dummy url");
+    dummy.set_query(Some(query));
+    dummy
+        .query_pairs()
+        .filter(|(k, _)| !k.is_empty())
+        .map(|(k, v)| KeyValue::new(k.into_owned(), v.into_owned()))
+        .collect()
+}
+
+/// URL のベースとフラグメントを保ったまま、クエリ部分を `params` の有効行で置き換える。
+pub fn compose_url(current_url: &str, params: &[KeyValue]) -> String {
+    let (base, _, fragment) = split_url_query(current_url);
+    let query = encode_query(params);
+    if query.is_empty() {
+        format!("{base}{fragment}")
+    } else {
+        format!("{base}?{query}{fragment}")
+    }
+}
+
+/// URL 側のクエリ変更を既存の Params テキストに反映する。
+/// `#` で始まる無効行は元の位置と文面を保ち、有効パラメータに変化が無ければ `None` を返す。
+pub fn merge_query_into_params_text(existing_text: &str, query: Option<&str>) -> Option<String> {
+    let incoming = query.map(parse_query).unwrap_or_default();
+    let current_enabled: Vec<KeyValue> = parse_params(existing_text)
+        .into_iter()
+        .filter(|p| p.enabled)
+        .collect();
+    if incoming == current_enabled {
+        return None;
+    }
+    let mut incoming_iter = incoming.into_iter();
+    let mut out: Vec<String> = Vec::new();
+    for raw in existing_text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            out.push(raw.to_string());
+            continue;
+        }
+        let has_key = match trimmed.split_once('=') {
+            Some((k, _)) => !k.trim().is_empty(),
+            None => true,
+        };
+        if has_key && let Some(kv) = incoming_iter.next() {
+            out.push(format!("{}={}", kv.key, kv.value));
+        }
+    }
+    for kv in incoming_iter {
+        out.push(format!("{}={}", kv.key, kv.value));
+    }
+    Some(out.join("\n"))
+}
+
 /// `Key: Value` 形式のテキストをヘッダ一覧に変換する。`#` 始まりの行は無効扱い。
 pub fn parse_headers(text: &str) -> Vec<KeyValue> {
     parse_lines(text, ':')
@@ -416,5 +515,83 @@ mod tests {
         assert!(!with(Some("text/plain"), "<!DOCTYPE html>").is_html());
         assert!(with(None, "  <!DOCTYPE html><html>").is_html());
         assert!(!with(None, "{\"a\":1}").is_html());
+    }
+
+    #[test]
+    fn split_and_strip_url_query_preserve_fragment() {
+        assert_eq!(
+            split_url_query("https://example.com/s?a=1&b=2#top"),
+            ("https://example.com/s", Some("a=1&b=2"), "#top")
+        );
+        assert_eq!(
+            split_url_query("https://example.com/s#frag?not_query"),
+            ("https://example.com/s", None, "#frag?not_query")
+        );
+        assert_eq!(
+            split_url_query("localhost:8080/items?"),
+            ("localhost:8080/items", Some(""), "")
+        );
+        assert_eq!(
+            strip_url_query("https://example.com/s?a=1#top"),
+            "https://example.com/s#top"
+        );
+        assert_eq!(
+            strip_url_query("localhost:8080/items"),
+            "localhost:8080/items"
+        );
+    }
+
+    #[test]
+    fn query_encode_parse_and_compose_round_trip() {
+        let params = vec![
+            KeyValue::new("q", "hello world"),
+            KeyValue::new("lang", "日本"),
+            KeyValue::new("sym", "a&b=c#d"),
+            KeyValue::disabled("skip", "me"),
+            KeyValue::new("tag", "1"),
+            KeyValue::new("tag", "2"),
+        ];
+        let url = compose_url("https://example.com/search?old=0#sec", &params);
+        assert_eq!(
+            url,
+            "https://example.com/search?q=hello+world&lang=%E6%97%A5%E6%9C%AC&sym=a%26b%3Dc%23d&tag=1&tag=2#sec"
+        );
+        let (_, query, fragment) = split_url_query(&url);
+        assert_eq!(fragment, "#sec");
+        assert_eq!(
+            parse_query(query.unwrap()),
+            vec![
+                KeyValue::new("q", "hello world"),
+                KeyValue::new("lang", "日本"),
+                KeyValue::new("sym", "a&b=c#d"),
+                KeyValue::new("tag", "1"),
+                KeyValue::new("tag", "2"),
+            ]
+        );
+        // 有効行が空なら `?` ごと取り除く
+        assert_eq!(
+            compose_url(&url, &[KeyValue::disabled("skip", "me")]),
+            "https://example.com/search#sec"
+        );
+    }
+
+    #[test]
+    fn merge_query_preserves_disabled_lines_and_skips_noop() {
+        let existing = "q=rust\n# page=2\nlimit=10\n# just a comment";
+        // 有効パラメータが変わらなければ None
+        assert_eq!(
+            merge_query_into_params_text(existing, Some("q=rust&limit=10")),
+            None
+        );
+        // 値の変更・追加でもコメント行の位置と文面を保つ
+        assert_eq!(
+            merge_query_into_params_text(existing, Some("q=rust&limit=20&sort=asc")),
+            Some("q=rust\n# page=2\nlimit=20\n# just a comment\nsort=asc".into())
+        );
+        // 全削除しても無効行だけは残る
+        assert_eq!(
+            merge_query_into_params_text(existing, None),
+            Some("# page=2\n# just a comment".into())
+        );
     }
 }
