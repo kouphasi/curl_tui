@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 
 use curl_tui::{
     app::{Action, App, Mode, PreviewState, ResponseState, TextField},
-    clipboard, collection, config, http, i18n, kitty,
+    clipboard, collection, config, http, http_file, i18n, kitty,
     model::Response,
     preview, t, tf, vimrc,
 };
@@ -32,46 +32,22 @@ async fn main() -> Result<()> {
     let config_path = config::default_path();
     let vimrc_path = vimrc::default_path();
     let loaded = load_config(&config_path);
-    let path = match std::env::args().nth(1).as_deref() {
-        Some("-h" | "--help") => {
-            println!(
-                "{}",
-                t!(
-                    "Usage: curl_tui [collection-file.json]",
-                    "使い方: curl_tui [コレクションファイル.json]"
-                )
-            );
-            println!(
-                "{}",
-                tf!(
-                    "Default: {p}",
-                    "既定: {p}",
-                    p = collection::default_path().display()
-                )
-            );
-            println!(
-                "{}",
-                tf!(
-                    "Config file: {p} (edit with :config)",
-                    "設定ファイル: {p} (:config で編集)",
-                    p = config_path.display()
-                )
-            );
-            println!(
-                "{}",
-                tf!(
-                    "vimrc (Vim-style mappings): {p} (edit with :vimrc)",
-                    "vimrc (Vim 形式のマッピング): {p} (:vimrc で編集)",
-                    p = vimrc_path.display()
-                )
-            );
-            return Ok(());
-        }
-        Some(p) => PathBuf::from(p),
-        None => collection::default_path(),
-    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print_help(&config_path, &vimrc_path);
+        return Ok(());
+    }
+    let (collection_arg, imports) = http_file::split_args(&args)?;
+    let path = collection_arg.unwrap_or_else(collection::default_path);
+    // 取り込みに失敗したら TUI を開く前にエラーで終える
+    let mut imported = Vec::new();
+    for file in &imports {
+        imported.extend(http_file::load(file)?);
+    }
     let requests = collection::load(&path)?;
     let mut app = App::new(requests);
+    let imported_count = imported.len();
+    app.import_requests(imported);
     if let Some(zoom) = std::env::var("CURL_TUI_PREVIEW_ZOOM")
         .ok()
         .and_then(|v| v.trim().trim_end_matches('%').parse::<i32>().ok())
@@ -82,6 +58,8 @@ async fn main() -> Result<()> {
     let vimrc_error = vimrc::load(&vimrc_path)
         .map(|vimrc| app.set_vimrc(vimrc))
         .err();
+    let vimrc_ok = vimrc_error.is_none();
+    let loaded_ok = loaded.is_ok();
     match loaded {
         Ok(config) => {
             app.set_keymap(config.keymap);
@@ -100,6 +78,14 @@ async fn main() -> Result<()> {
                 "設定エラー (既定のキーで起動): {e:#}"
             )
         }
+    }
+    // 設定のエラーが無ければ、取り込んだ件数を知らせる
+    if imported_count > 0 && loaded_ok && vimrc_ok {
+        app.status = tf!(
+            "Imported {imported_count} request(s) from .http file(s) (:w to save to {p})",
+            "{imported_count} 件のリクエストを .http ファイルから取り込みました (:w で {p} に保存)",
+            p = path.display()
+        );
     }
     let browser = preview::find_browser();
     app.preview_unavailable = preview_unavailable(browser.as_deref());
@@ -126,6 +112,48 @@ async fn main() -> Result<()> {
     disable_extras(enhanced());
     ratatui::restore();
     result
+}
+
+/// `--help` の内容を表示する。
+fn print_help(config_path: &Path, vimrc_path: &Path) {
+    println!(
+        "{}",
+        t!(
+            "Usage: curl_tui [collection-file.json] [file.http ...]",
+            "使い方: curl_tui [コレクションファイル.json] [ファイル.http ...]"
+        )
+    );
+    println!(
+        "{}",
+        tf!(
+            "Default: {p}",
+            "既定: {p}",
+            p = collection::default_path().display()
+        )
+    );
+    println!(
+        "{}",
+        tf!(
+            "Config file: {p} (edit with :config)",
+            "設定ファイル: {p} (:config で編集)",
+            p = config_path.display()
+        )
+    );
+    println!(
+        "{}",
+        tf!(
+            "vimrc (Vim-style mappings): {p} (edit with :vimrc)",
+            "vimrc (Vim 形式のマッピング): {p} (:vimrc で編集)",
+            p = vimrc_path.display()
+        )
+    );
+    println!(
+        "{}",
+        t!(
+            "Files ending in .http / .rest are imported into the collection (VS Code REST Client / JetBrains HTTP Client format)",
+            ".http / .rest のファイルはコレクションに取り込みます (VS Code REST Client / JetBrains HTTP Client 形式)"
+        )
+    );
 }
 
 /// 設定ファイルを読み、表示言語を切り替えて設定を返す。キーマップなどに

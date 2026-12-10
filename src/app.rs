@@ -470,6 +470,25 @@ impl App {
         app
     }
 
+    /// `.http` ファイルなどから読み込んだリクエストをコレクションの末尾に加え、先頭を選択する。
+    /// コレクションが未保存の初期状態 (既定のリクエスト 1 件だけ) なら置き換える。
+    pub fn import_requests(&mut self, requests: Vec<Request>) {
+        if requests.is_empty() {
+            return;
+        }
+        self.commit();
+        let first = if self.collection == [Request::default()] {
+            self.collection.clear();
+            0
+        } else {
+            self.collection.len()
+        };
+        self.collection.extend(requests);
+        self.selected = first;
+        self.load_selected();
+        self.sync_curl_view();
+    }
+
     /// エディタの内容から現在のリクエストを組み立てる。
     pub fn current_request(&self) -> Request {
         Request {
@@ -2716,6 +2735,35 @@ mod tests {
             panic!("expected Save");
         };
         assert_eq!(reqs[0].method, HttpMethod::Post);
+    }
+
+    #[test]
+    fn import_requests_appends_or_replaces_default_and_selects_first() {
+        let imported = |name: &str| Request {
+            name: name.into(),
+            method: HttpMethod::Post,
+            url: "http://localhost/items?a=1".into(),
+            ..Default::default()
+        };
+        // 初期状態 (既定のリクエストだけ) なら置き換える
+        let mut app = App::new(vec![]);
+        app.import_requests(vec![imported("x"), imported("y")]);
+        assert_eq!(app.collection.len(), 2);
+        assert_eq!(app.selected, 0);
+        assert_eq!(app.method, HttpMethod::Post);
+        assert_eq!(app.params.text(), "a=1");
+
+        // 既存のコレクションには追加する
+        let existing = Request {
+            name: "keep".into(),
+            ..Default::default()
+        };
+        let mut app = App::new(vec![existing]);
+        app.import_requests(vec![imported("z")]);
+        assert_eq!(app.collection.len(), 2);
+        assert_eq!(app.collection[0].name, "keep");
+        assert_eq!(app.selected, 1);
+        assert_eq!(app.url.text(), "http://localhost/items?a=1");
     }
 
     fn html_response() -> Response {

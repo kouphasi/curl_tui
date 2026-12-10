@@ -18,6 +18,7 @@ Rust で作った Postman 風の TUI HTTP クライアントです。
 - リクエストに対応する curl コマンドの表示 (cURL タブ、bash / zsh / sh 向け)
 - Visual モードでの文字選択とクリップボードへのコピー (`v` / `V` → `y`。cURL タブやレスポンスの Body / Headers でも可)
 - コレクション管理 (新規 / 複製 / 削除 / 名前変更) と JSON ファイルへの保存
+- `.http` / `.rest` ファイル (VS Code REST Client / JetBrains HTTP Client 形式) の取り込み (`curl_tui api.http`)
 - キーバインドのカスタマイズ (JSONC の設定ファイル。`:config` でエディタが開き、保存して閉じると反映)
 - Vim 形式のキーマッピング (`~/.config/curl_tui/vimrc` に `imap jj <Esc>` のように書ける。`:vimrc` で編集)
 - 表示言語は英語 (既定) / 日本語 (設定ファイルに `"lang": "ja"`)
@@ -53,7 +54,36 @@ macOS でダウンロードしたバイナリが「開発元を検証できな�
 ```sh
 cargo run --release                   # 既定: ~/.config/curl_tui/collection.json
 cargo run --release -- my_api.json    # 保存先ファイルを指定
+cargo run --release -- api.http       # .http ファイルのリクエストを取り込んで起動
+cargo run --release -- my_api.json a.http b.rest  # 指定したコレクションに複数ファイルを取り込む
 ```
+
+### `.http` ファイルの取り込み
+
+拡張子が `.http` / `.rest` のファイルを引数に渡すと、中のリクエストをコレクションの末尾に追加し、
+取り込んだ最初のリクエストを選択した状態で起動します (コレクションが初期状態なら置き換えます)。
+取り込んだだけではファイルに保存されないので、残したい場合は `:w` で保存してください。
+
+```http
+@host = https://httpbin.org
+
+### Get with query
+GET {{host}}/get?q=rust HTTP/1.1
+Accept: application/json
+
+### Create item
+POST {{host}}/post
+Content-Type: application/json
+
+{"name": "taro"}
+```
+
+- `###` でリクエストを区切り、後ろの文字列がリクエスト名になります (`# @name xxx` / `// @name xxx` でも可)
+- `@name = value` のファイル変数を `{{name}}` で参照できます (`{{$guid}}` などのシステム変数や未定義の変数はそのまま残ります)
+- リクエスト行は `METHOD URL [HTTP/1.1]`。メソッドを省略すると GET。`?` / `&` で始まる次の行はクエリの続きとして扱います
+- ボディを `< ./file.json` と書くとファイルの中身を読み込みます (`<@ ./file.json` なら変数も展開)。パスは `.http` ファイルからの相対パス
+- `#` / `//` のコメント行、JetBrains のスクリプト (`< {% %}` / `> {% %}`) や出力先指定 (`>> file`) は読み飛ばします
+- 対応していないメソッド (TRACE など) や書式の誤りがあれば、行番号付きのエラーを表示して起動しません
 
 ### キー操作
 
