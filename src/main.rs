@@ -28,6 +28,11 @@ use curl_tui::{
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // バージョン表示は設定の読み込みより先に処理し、余計な出力や副作用を避ける
+    if matches!(std::env::args().nth(1).as_deref(), Some("-v" | "--version")) {
+        println!("curl_tui {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     // 表示言語は設定ファイルで決まるので、何かを表示する前に読む
     let config_path = config::default_path();
     let vimrc_path = vimrc::default_path();
@@ -37,8 +42,8 @@ async fn main() -> Result<()> {
             println!(
                 "{}",
                 t!(
-                    "Usage: curl_tui [collection-file.json]",
-                    "使い方: curl_tui [コレクションファイル.json]"
+                    "Usage: curl_tui [collection-file.json]\n       curl_tui -v | --version   Show version\n       curl_tui -h | --help      Show this help",
+                    "使い方: curl_tui [コレクションファイル.json]\n        curl_tui -v | --version   バージョンを表示\n        curl_tui -h | --help      このヘルプを表示"
                 )
             );
             println!(
