@@ -200,7 +200,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     };
     let mut spans = Vec::new();
     let common = [
-        ("Ctrl+HJKL", "Panes", "ペイン移動"),
+        ("1-4/Ctrl+HJKL", "Panes", "ペイン移動"),
         (
             "Shift+Esc",
             if app.zoomed { "Unzoom" } else { "Zoom" },
@@ -262,7 +262,7 @@ fn draw_collection(frame: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
     let list = List::new(items)
-        .block(block(app, Focus::Collection, " Collection "))
+        .block(block(app, Focus::Collection, " [1] Collection "))
         .highlight_style(
             Style::new()
                 .bg(Color::DarkGray)
@@ -289,7 +289,7 @@ fn draw_url(frame: &mut Frame, app: &App, area: Rect) {
     .block(block(app, Focus::Url, " Method "));
     frame.render_widget(method, method_area);
 
-    let title = format!(" URL  [{}] ", app.collection[app.selected].name);
+    let title = format!(" [2] URL  [{}] ", app.collection[app.selected].name);
     draw_field(
         frame,
         &app.url,
@@ -311,7 +311,7 @@ fn draw_request(frame: &mut Frame, app: &App, area: Rect) {
         .select(app.request_tab.index())
         .highlight_style(Style::new().fg(Color::Yellow).bold().underlined())
         .divider("│");
-    let blk = block(app, Focus::Request, " Request ");
+    let blk = block(app, Focus::Request, " [3] Request ");
     let inner = blk.inner(area);
     frame.render_widget(blk, area);
     let [tab_area, body_area] =
@@ -558,7 +558,7 @@ fn draw_view(
 }
 
 fn draw_response(frame: &mut Frame, app: &App, area: Rect) {
-    let mut title = vec![Span::raw(" Response ")];
+    let mut title = vec![Span::raw(" [4] Response ")];
     if let ResponseState::Done(r) = &app.response {
         title.push(
             Span::raw(format!(" {} {} ", r.status, r.status_text))
@@ -704,6 +704,12 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
 fn draw_help(frame: &mut Frame) {
     // (キー, キー (日本語。同じなら空), 英語の説明, 日本語の説明)
     let rows: &[(&str, &str, &str, &str)] = &[
+        (
+            "1 / 2 / 3 / 4",
+            "",
+            "Jump to pane (Collection / URL / Request / Response)",
+            "ペインへ移動 (Collection / URL / Request / Response)",
+        ),
         (
             "Ctrl+H/J/K/L",
             "",
@@ -900,16 +906,18 @@ mod tests {
         let screen = render(&app);
         for s in [
             "curl_tui",
-            "Collection",
+            "[1] Collection",
             "Users",
             "Method",
+            "[2] URL",
             "GET",
             "https://api.example.com/users",
+            "[3] Request",
             "Params",
             "Headers",
             "Body",
             "cURL",
-            "Response",
+            "[4] Response",
         ] {
             assert!(screen.contains(s), "missing {s:?}\n{screen}");
         }

@@ -618,6 +618,10 @@ pub const DEFAULTS: &[(&str, &[(&str, Command)])] = &[
             ("q", Command::AppQuit),
             ("?", Command::AppShowHelp),
             (":", Command::AppOpenCommandLine),
+            ("1", Command::PaneFocusCollection),
+            ("2", Command::PaneFocusUrl),
+            ("3", Command::PaneFocusRequest),
+            ("4", Command::PaneFocusResponse),
             ("ctrl-h", Command::PaneFocusLeft),
             ("ctrl-j", Command::PaneFocusDown),
             ("ctrl-k", Command::PaneFocusUp),
@@ -1102,7 +1106,23 @@ mod tests {
         assert_eq!(km.lookup(url, &keys("tab")), Lookup::None);
         assert_eq!(km.lookup(collection, &keys("tab")), Lookup::None);
         assert_eq!(km.lookup(request, &keys("shift-l")), Lookup::None);
-        assert_eq!(km.lookup(request, &keys("1")), Lookup::None);
+        // 数字キー 1〜4 は Normal でペイン移動 (タブ移動ではない)
+        assert_eq!(
+            km.lookup(request, &keys("1")),
+            found(Command::PaneFocusCollection, false)
+        );
+        assert_eq!(
+            km.lookup(normal, &keys("2")),
+            found(Command::PaneFocusUrl, false)
+        );
+        assert_eq!(
+            km.lookup(normal, &keys("3")),
+            found(Command::PaneFocusRequest, false)
+        );
+        assert_eq!(
+            km.lookup(normal, &keys("4")),
+            found(Command::PaneFocusResponse, false)
+        );
         // メソッド変更は URL ペイン限定
         assert_eq!(
             km.lookup(url, &keys("m")),

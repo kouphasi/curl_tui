@@ -444,8 +444,8 @@ impl App {
             regions: RefCell::new(Regions::default()),
             spinner: 0,
             status: t!(
-                "? for help / Ctrl+R to send / Ctrl+H/J/K/L to move between panes",
-                "? でヘルプ / Ctrl+R で送信 / Ctrl+H/J/K/L でペイン移動"
+                "? for help / Ctrl+R to send / 1-4 or Ctrl+H/J/K/L to move panes",
+                "? でヘルプ / Ctrl+R で送信 / 1-4・Ctrl+H/J/K/L でペイン移動"
             )
             .to_string(),
             keymap: Keymap::default(),
@@ -2394,8 +2394,8 @@ mod tests {
         assert_eq!(app.request_tab, RequestTab::Headers);
         app.handle_key(key(KeyCode::BackTab));
         assert_eq!(app.request_tab, RequestTab::Params);
-        // H / L / gt / gT / 1-4 は既定ではタブを切り替えない
-        for keys in ["H", "L", "gt", "gT", "2", "3", "4"] {
+        // H / L / gt / gT は既定ではタブを切り替えない (1-4 はペイン移動)
+        for keys in ["H", "L", "gt", "gT"] {
             type_str(&mut app, keys);
             assert_eq!(app.request_tab, RequestTab::Params, "{keys}");
         }
@@ -2683,6 +2683,79 @@ mod tests {
         app.handle_key(ctrl('w'));
         app.handle_key(ctrl('w'));
         assert_eq!(app.focus, Focus::Url);
+    }
+
+    #[test]
+    fn number_keys_focus_panes() {
+        let mut app = App::new(vec![]);
+        app.set_response(Ok(Response {
+            status: 200,
+            headers: vec![("content-type".into(), "text/html".into())],
+            body: "<html>hello world</html>".into(),
+            ..Default::default()
+        }));
+
+        // 1〜4 で任意のペインへ直接移動できる
+        app.handle_key(key(KeyCode::Char('1')));
+        assert_eq!(app.focus, Focus::Collection);
+        app.handle_key(key(KeyCode::Char('4')));
+        assert_eq!(app.focus, Focus::Response);
+        // Response (TextView) からも 1〜3 で移動でき、0 は行頭移動のまま
+        app.handle_key(key(KeyCode::Char('l')));
+        assert_eq!(app.response_body_view.cursor(), (0, 1));
+        app.handle_key(key(KeyCode::Char('0')));
+        assert_eq!(app.focus, Focus::Response);
+        assert_eq!(app.response_body_view.cursor(), (0, 0));
+        // Preview タブからも 1〜3 で移動でき、0 は倍率リセットのまま
+        app.set_response_tab(ResponseTab::Preview);
+        app.handle_key(key(KeyCode::Char('+')));
+        assert_eq!(app.preview_zoom, 125);
+        app.handle_key(key(KeyCode::Char('0')));
+        assert_eq!(app.preview_zoom, 100);
+        assert_eq!(app.focus, Focus::Response);
+        app.handle_key(key(KeyCode::Char('3')));
+        assert_eq!(app.focus, Focus::Request);
+        // cURL タブ (TextView) からも移動できる
+        app.set_request_tab(RequestTab::Curl);
+        app.handle_key(key(KeyCode::Char('2')));
+        assert_eq!(app.focus, Focus::Url);
+
+        // 直接移動した後も Collection から Ctrl+L で直前の右側ペインに戻れる
+        app.handle_key(key(KeyCode::Char('4')));
+        app.handle_key(key(KeyCode::Char('1')));
+        app.handle_key(ctrl('l'));
+        assert_eq!(app.focus, Focus::Response);
+
+        // 全画面表示中でも 1〜4 でペイン移動できる
+        app.zoomed = true;
+        app.handle_key(key(KeyCode::Char('1')));
+        assert_eq!(app.focus, Focus::Collection);
+        assert!(app.zoomed);
+        app.zoomed = false;
+
+        // Visual モード中は移動しない
+        app.set_response_tab(ResponseTab::Body);
+        app.handle_key(key(KeyCode::Char('4')));
+        app.handle_key(key(KeyCode::Char('v')));
+        assert_eq!(app.mode, Mode::Visual);
+        app.handle_key(key(KeyCode::Char('1')));
+        assert_eq!(app.focus, Focus::Response);
+        app.handle_key(key(KeyCode::Esc));
+
+        // Command / Rename モードでは文字として入力される
+        app.handle_key(key(KeyCode::Char(':')));
+        type_str(&mut app, "1234");
+        assert_eq!(app.command.text(), "1234");
+        assert_eq!(app.focus, Focus::Response);
+        app.handle_key(key(KeyCode::Esc));
+
+        app.handle_key(key(KeyCode::Char('1')));
+        app.handle_key(key(KeyCode::Char('r')));
+        assert_eq!(app.mode, Mode::Rename);
+        app.handle_key(key(KeyCode::Char('2')));
+        assert!(app.rename.text().ends_with('2'));
+        assert_eq!(app.focus, Focus::Collection);
+        app.handle_key(key(KeyCode::Esc));
     }
 
     #[test]

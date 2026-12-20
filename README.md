@@ -62,6 +62,7 @@ Vim 風の操作感になっています。テキスト欄 (URL / Params / Heade
 
 | キー | 動作 |
 | --- | --- |
+| `1` / `2` / `3` / `4` | ペインへ移動 (`[1]` Collection / `[2]` URL / `[3]` Request / `[4]` Response) |
 | `Ctrl+H` / `Ctrl+J` / `Ctrl+K` / `Ctrl+L` | ペイン移動 (左 / 下 / 上 / 右) |
 | `Ctrl+W` `h`/`j`/`k`/`l` | ペイン移動 (`Ctrl+W w` / `W` で順送り / 逆送り) |
 | `Shift+Esc` / `Ctrl+W z` | 選択中のペインを全画面表示 / 元に戻す |
