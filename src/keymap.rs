@@ -44,7 +44,6 @@ commands! {
     AppShowHelp => "app::ShowHelp", "Show help", "ヘルプを表示";
     AppOpenCommandLine => "app::OpenCommandLine", "Open the : command line", ": コマンドラインを開く";
     AppOpenConfig => "app::OpenConfig", "Open this config file in your editor (same as :config)", "この設定ファイルをエディタで開く (:config と同じ)";
-    AppOpenVimrc => "app::OpenVimrc", "Open the vimrc file (Vim-style mappings) in your editor (same as :vimrc)", "vimrc ファイル (Vim 形式のマッピング) をエディタで開く (:vimrc と同じ)";
 
     PaneFocusLeft => "pane::FocusLeft", "Focus the pane to the left (Collection)", "左のペイン (Collection) へ";
     PaneFocusDown => "pane::FocusDown", "Focus the pane below", "下のペインへ";
@@ -268,6 +267,48 @@ impl ContextSet {
     }
 }
 
+/// 0.4.0 で廃止したコンテキスト名。設定に残っていても全体エラーにはせず警告して読み飛ばす。
+const DEPRECATED_CONTEXTS: &[&str] = &["Insert"];
+
+/// 0.4.0 で廃止したコマンド名。設定に残っていても全体エラーにはせず警告して読み飛ばす。
+const DEPRECATED_COMMANDS: &[&str] = &[
+    "app::OpenVimrc",
+    "vim::Insert",
+    "vim::Append",
+    "vim::InsertAtLineStart",
+    "vim::AppendAtLineEnd",
+    "vim::OpenLineBelow",
+    "vim::OpenLineAbove",
+    "vim::DeleteChar",
+    "vim::DeleteCharBefore",
+    "vim::DeleteToLineEnd",
+    "vim::ChangeToLineEnd",
+    "vim::SubstituteChar",
+    "vim::SubstituteLine",
+    "vim::PasteAfter",
+    "vim::PasteBefore",
+    "vim::Undo",
+    "vim::ReplaceChar",
+    "vim::Delete",
+    "vim::Change",
+    "editor::Newline",
+    "editor::InsertTab",
+];
+
+fn is_deprecated_context(name: &str) -> bool {
+    DEPRECATED_CONTEXTS.contains(&name)
+}
+
+fn is_deprecated_command(name: &str) -> bool {
+    DEPRECATED_COMMANDS.contains(&name)
+}
+
+fn push_unique(list: &mut Vec<String>, name: &str) {
+    if !list.iter().any(|existing| existing == name) {
+        list.push(name.to_string());
+    }
+}
+
 /// `"Normal && !Collection"` のようなコンテキストの条件式。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextExpr {
@@ -281,12 +322,33 @@ pub enum ContextExpr {
 
 impl ContextExpr {
     pub fn parse(s: &str) -> Result<Self, String> {
+        Self::parse_inner(s, None)
+    }
+
+    /// 廃止されたコンテキスト名を含む場合は `Ok(None)` を返し、`deprecated` にその名前を追記する。
+    fn parse_allowing_deprecated(
+        s: &str,
+        deprecated: &mut Vec<String>,
+    ) -> Result<Option<Self>, String> {
+        let mut found = Vec::new();
+        let expr = Self::parse_inner(s, Some(&mut found))?;
+        if found.is_empty() {
+            Ok(Some(expr))
+        } else {
+            for name in found {
+                push_unique(deprecated, &name);
+            }
+            Ok(None)
+        }
+    }
+
+    fn parse_inner(s: &str, mut deprecated: Option<&mut Vec<String>>) -> Result<Self, String> {
         if s.trim().is_empty() {
             return Ok(ContextExpr::Always);
         }
         let tokens = tokenize(s)?;
         let mut pos = 0;
-        let expr = parse_or(&tokens, &mut pos)?;
+        let expr = parse_or(&tokens, &mut pos, &mut deprecated)?;
         if pos != tokens.len() {
             return Err(tf!(
                 "Invalid context expression \"{s}\"",
@@ -364,33 +426,47 @@ fn tokenize(s: &str) -> Result<Vec<Token>, String> {
     Ok(tokens)
 }
 
-fn parse_or(tokens: &[Token], pos: &mut usize) -> Result<ContextExpr, String> {
-    let mut left = parse_and(tokens, pos)?;
+fn parse_or(
+    tokens: &[Token],
+    pos: &mut usize,
+    deprecated: &mut Option<&mut Vec<String>>,
+) -> Result<ContextExpr, String> {
+    let mut left = parse_and(tokens, pos, deprecated)?;
     while tokens.get(*pos) == Some(&Token::Or) {
         *pos += 1;
-        let right = parse_and(tokens, pos)?;
+        let right = parse_and(tokens, pos, deprecated)?;
         left = ContextExpr::Or(Box::new(left), Box::new(right));
     }
     Ok(left)
 }
 
-fn parse_and(tokens: &[Token], pos: &mut usize) -> Result<ContextExpr, String> {
-    let mut left = parse_unary(tokens, pos)?;
+fn parse_and(
+    tokens: &[Token],
+    pos: &mut usize,
+    deprecated: &mut Option<&mut Vec<String>>,
+) -> Result<ContextExpr, String> {
+    let mut left = parse_unary(tokens, pos, deprecated)?;
     while tokens.get(*pos) == Some(&Token::And) {
         *pos += 1;
-        let right = parse_unary(tokens, pos)?;
+        let right = parse_unary(tokens, pos, deprecated)?;
         left = ContextExpr::And(Box::new(left), Box::new(right));
     }
     Ok(left)
 }
 
-fn parse_unary(tokens: &[Token], pos: &mut usize) -> Result<ContextExpr, String> {
+fn parse_unary(
+    tokens: &[Token],
+    pos: &mut usize,
+    deprecated: &mut Option<&mut Vec<String>>,
+) -> Result<ContextExpr, String> {
     let token = tokens.get(*pos);
     *pos += 1;
     match token {
-        Some(Token::Not) => Ok(ContextExpr::Not(Box::new(parse_unary(tokens, pos)?))),
+        Some(Token::Not) => Ok(ContextExpr::Not(Box::new(parse_unary(
+            tokens, pos, deprecated,
+        )?))),
         Some(Token::Open) => {
-            let inner = parse_or(tokens, pos)?;
+            let inner = parse_or(tokens, pos, deprecated)?;
             if tokens.get(*pos) != Some(&Token::Close) {
                 return Err(t!(
                     "Unclosed ( in the context expression",
@@ -401,18 +477,23 @@ fn parse_unary(tokens: &[Token], pos: &mut usize) -> Result<ContextExpr, String>
             *pos += 1;
             Ok(inner)
         }
-        Some(Token::Ident(name)) => Ctx::ALL
-            .iter()
-            .find(|c| c.name() == name)
-            .map(|c| ContextExpr::Is(*c))
-            .ok_or_else(|| {
+        Some(Token::Ident(name)) => {
+            if let Some(ctx) = Ctx::ALL.iter().find(|c| c.name() == name) {
+                Ok(ContextExpr::Is(*ctx))
+            } else if is_deprecated_context(name)
+                && let Some(list) = deprecated.as_deref_mut()
+            {
+                push_unique(list, name);
+                Ok(ContextExpr::Always)
+            } else {
                 let names: Vec<&str> = Ctx::ALL.iter().map(|c| c.name()).collect();
                 let names = names.join(" / ");
-                tf!(
+                Err(tf!(
                     "Unknown context \"{name}\" (available: {names})",
                     "不明なコンテキスト \"{name}\" (使える名前: {names})"
-                )
-            }),
+                ))
+            }
+        }
         _ => Err(t!(
             "Invalid context expression",
             "コンテキストの書き方が正しくありません"
@@ -547,7 +628,7 @@ impl KeyStroke {
 }
 
 /// 名前の付いたキー (`"enter"` / `"pageup"` / `"f5"`)。小文字で渡す。
-pub(crate) fn named_key(name: &str) -> Option<KeyCode> {
+fn named_key(name: &str) -> Option<KeyCode> {
     if let Some((_, code)) = NAMED_KEYS.iter().find(|(n, _)| *n == name) {
         return Some(*code);
     }
@@ -555,7 +636,7 @@ pub(crate) fn named_key(name: &str) -> Option<KeyCode> {
     (1..=12).contains(&n).then_some(KeyCode::F(n))
 }
 
-pub(crate) fn upper(c: char) -> char {
+fn upper(c: char) -> char {
     let mut it = c.to_uppercase();
     match (it.next(), it.next()) {
         (Some(u), None) => u,
@@ -912,21 +993,40 @@ impl Default for Keymap {
 impl Keymap {
     /// 既定のキーマップに設定ファイルの内容を重ねる。
     pub fn with_user(sections: &[Section]) -> Result<Self, String> {
+        Self::with_user_warnings(sections).map(|(keymap, _)| keymap)
+    }
+
+    /// 既定のキーマップに設定ファイルの内容を重ねる。
+    /// 廃止されたコンテキスト / コマンドは警告一覧に記録して読み飛ばし、残りのバインドは有効にする。
+    pub fn with_user_warnings(sections: &[Section]) -> Result<(Self, Vec<String>), String> {
         let mut keymap = Self::default();
+        let mut deprecated = Vec::new();
         for (i, section) in sections.iter().enumerate() {
             let n = i + 1;
             let at = tf!("\"keymap\" entry {n}", "\"keymap\" の {n} 番目");
-            let context = ContextExpr::parse(&section.context).map_err(|e| format!("{at}: {e}"))?;
+            let Some(context) =
+                ContextExpr::parse_allowing_deprecated(&section.context, &mut deprecated)
+                    .map_err(|e| format!("{at}: {e}"))?
+            else {
+                continue;
+            };
             for (key, name) in &section.bindings {
                 let keys = parse_keys(key).map_err(|e| format!("{at}: {e}"))?;
                 let command = match name {
                     None => None,
-                    Some(name) => Some(Command::from_name(name).ok_or_else(|| {
-                        tf!(
-                            "{at} (\"{key}\"): unknown command \"{name}\"",
-                            "{at} (\"{key}\"): 不明なコマンド \"{name}\""
-                        )
-                    })?),
+                    Some(name) => match Command::from_name(name) {
+                        Some(cmd) => Some(cmd),
+                        None if is_deprecated_command(name) => {
+                            push_unique(&mut deprecated, name);
+                            continue;
+                        }
+                        None => {
+                            return Err(tf!(
+                                "{at} (\"{key}\"): unknown command \"{name}\"",
+                                "{at} (\"{key}\"): 不明なコマンド \"{name}\""
+                            ));
+                        }
+                    },
                 };
                 keymap.bindings.push(Binding {
                     context: context.clone(),
@@ -936,7 +1036,7 @@ impl Keymap {
                 keymap.user_count += 1;
             }
         }
-        Ok(keymap)
+        Ok((keymap, deprecated))
     }
 
     /// 設定ファイルで追加されたバインドの数。
@@ -1180,5 +1280,40 @@ mod tests {
         assert!(err.unwrap_err().contains("app::Nope"));
         assert!(Keymap::with_user(&[section("Nope", &[])]).is_err());
         assert!(Keymap::with_user(&[section("", &[("ctrl-", Some("app::Quit"))])]).is_err());
+    }
+
+    #[test]
+    fn deprecated_contexts_and_commands_are_skipped_with_warnings() {
+        let section = |context: &str, bindings: &[(&str, Option<&str>)]| Section {
+            context: context.to_string(),
+            bindings: bindings
+                .iter()
+                .map(|(k, c)| (k.to_string(), c.map(str::to_string)))
+                .collect(),
+        };
+        let (km, warnings) = Keymap::with_user_warnings(&[
+            section("Insert && Url", &[("enter", Some("vim::NormalMode"))]),
+            section(
+                "Normal",
+                &[
+                    ("space v", Some("app::OpenVimrc")),
+                    ("space i", Some("vim::Insert")),
+                    ("space w", Some("app::Save")),
+                    ("space x", Some("app::OpenVimrc")),
+                ],
+            ),
+        ])
+        .unwrap();
+        assert_eq!(km.user_count(), 1);
+        assert_eq!(warnings, vec!["Insert", "app::OpenVimrc", "vim::Insert"]);
+        let normal = ContextSet::default().with(Ctx::Normal);
+        assert_eq!(
+            km.lookup(normal, &keys("space w")),
+            found(Command::AppSave, false)
+        );
+        assert_eq!(km.lookup(normal, &keys("space v")), Lookup::None);
+        // 廃止名と綴りミスが混ざったコンテキストは引き続きエラーになる
+        assert!(Keymap::with_user_warnings(&[section("Insert && Nomal", &[])]).is_err());
+        assert!(Keymap::with_user_warnings(&[section("Insert &&", &[])]).is_err());
     }
 }

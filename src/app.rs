@@ -4,8 +4,6 @@
 //! 実際の送信や保存は [`Action`] として呼び出し側 (main) に返す。
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
-use std::time::Instant;
 
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -17,7 +15,6 @@ use crate::editor::TextEditor;
 use crate::keymap::{Command, ContextSet, Ctx, KeyStroke, Keymap, Lookup};
 use crate::model::{self, HttpMethod, Request, Response};
 use crate::validate::{self, Diagnostic, Severity};
-use crate::vimrc::{MapMode, Vimrc};
 use crate::{t, tf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,8 +231,6 @@ pub enum Action {
     SaveAndQuit(Vec<Request>),
     /// 設定ファイルをエディタで開き、閉じたら読み直す
     EditConfig,
-    /// vimrc ファイルをエディタで開き、閉じたら読み直す
-    EditVimrc,
     /// テキストをクリップボードにコピーする
     Copy(String),
     /// テキスト欄の内容を外部エディタ ($EDITOR) で開き、閉じたら
@@ -390,13 +385,6 @@ pub struct App {
     clipboard: Option<String>,
     /// Collection から Ctrl+L で戻る先
     last_right_focus: Focus,
-    /// 設定ファイルの "vimrc" (キー → キーのマッピング)
-    vimrc: Vimrc,
-    /// まだ処理していないキー (Vim の typeahead)。マッピングの続きを待っているか、
-    /// マッピングを展開した結果のキー
-    typeahead: VecDeque<Queued>,
-    /// マッピングの続きのキーを待ち始めた時刻 (待っていないときは None)
-    waiting_since: Option<Instant>,
     /// 検査でエラーが出て送信を止めたときの入力内容。同じ内容でもう一度送信すると、そのまま送る
     send_anyway: Option<Draft>,
     /// 送信時に出た警告。レスポンスが届いたらステータスに添える
@@ -407,17 +395,6 @@ pub struct App {
 /// (キーが空の Params など) の変更も見分けられるよう、テキストのまま比べる。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Draft(HttpMethod, [String; 4]);
-
-/// typeahead の 1 キー。
-#[derive(Debug, Clone, Copy)]
-struct Queued {
-    event: KeyEvent,
-    /// マッピングを適用してよいか (noremap の展開結果は false)
-    remap: bool,
-}
-
-/// マッピングの展開を繰り返せる回数 (Vim の maxmapdepth)。
-const MAX_MAP_DEPTH: usize = 1000;
 
 impl App {
     pub fn new(mut collection: Vec<Request>) -> Self {
@@ -473,9 +450,6 @@ impl App {
             visual: Visual::default(),
             clipboard: None,
             last_right_focus: Focus::Url,
-            vimrc: Vimrc::default(),
-            typeahead: VecDeque::new(),
-            waiting_since: None,
             send_anyway: None,
             send_warning: None,
         };
@@ -1071,8 +1045,8 @@ impl App {
         Action::Copy(text)
     }
 
-    /// 外部エディタで編集した内容を書き戻す。
-    pub fn apply_external_edit(&mut self, field: TextField, text: &str) {
+    /// 外部エディタで編集した内容を書き戻す。内容が変わった場合は `true` を返す。
+    pub fn apply_external_edit(&mut self, field: TextField, text: &str) -> bool {
         // エディタは末尾に改行を足すことが多いので 1 つだけ取り除く
         let text = text
             .strip_suffix("\r\n")
@@ -1083,7 +1057,7 @@ impl App {
         if ed.text() == text {
             self.status = tf!("{f}: no changes", "{f}: 変更なし", f = field.name());
             self.report_edit_problems(field);
-            return;
+            return false;
         }
         ed.set_text(text);
         ed.set_cursor(0, 0);
@@ -1097,6 +1071,7 @@ impl App {
             f = field.name()
         );
         self.report_edit_problems(field);
+        true
     }
 
     /// 外部エディタで編集した欄を検査し、問題があれば最初の行を覚えて
@@ -1193,133 +1168,19 @@ impl App {
         self.clear_pending();
     }
 
-    /// Vim 形式のマッピング (設定ファイルの "vimrc") を設定する。
-    pub fn set_vimrc(&mut self, vimrc: Vimrc) {
-        self.vimrc = vimrc;
-        self.clear_typeahead();
-    }
-
-    fn clear_typeahead(&mut self) {
-        self.typeahead.clear();
-        self.waiting_since = None;
-    }
-
-    /// マッピングの続きを待つのをやめる時刻 (待っていなければ None)。
-    pub fn key_deadline(&self) -> Option<Instant> {
-        Some(self.waiting_since? + self.vimrc.timeout?)
-    }
-
-    /// 続きのキーが来なかった: 待っていたキーを、当てはまる短いマッピング
-    /// (なければそのままのキー) として処理する。
-    pub fn key_timeout(&mut self) -> Action {
-        self.run_typeahead(true)
-    }
-
-    /// 処理を中断した (Action を返した) キーが残っているか。残っていれば
-    /// [`App::resume_keys`] で続きを処理する。
-    pub fn has_queued_keys(&self) -> bool {
-        self.waiting_since.is_none() && !self.typeahead.is_empty()
-    }
-
-    pub fn resume_keys(&mut self) -> Action {
-        self.run_typeahead(false)
-    }
-
-    /// いまのモードに対応する Vim の map モード。マッピングを使わないときは None。
-    fn map_mode(&self) -> Option<MapMode> {
-        match self.mode {
-            Mode::Normal if self.operator.is_some() => Some(MapMode::OperatorPending),
-            Mode::Normal => Some(MapMode::Normal),
-            Mode::Visual => Some(MapMode::Visual),
-            Mode::Command | Mode::Rename => Some(MapMode::CmdLine),
-            Mode::Help => None,
-        }
-    }
-
-    /// typeahead のキーを、マッピングを適用しながら順に処理する。main に返す Action が
-    /// 出たらそこで止める (残りは [`App::resume_keys`] で処理する)。`flush` は
-    /// タイムアウト: マッピングの続きを待たない。
-    fn run_typeahead(&mut self, flush: bool) -> Action {
-        let mut depth = 0;
-        loop {
-            if self.typeahead.front().is_some_and(|q| q.remap)
-                && !self.vimrc.is_empty()
-                && let Some(mode) = self.map_mode()
-            {
-                let seq: Vec<KeyStroke> = self
-                    .typeahead
-                    .iter()
-                    .take_while(|q| q.remap)
-                    .map(|q| KeyStroke::from_event(&q.event))
-                    .collect();
-                let found = self.vimrc.find(mode, &seq);
-                // 続きのキーが来るかもしれない (typeahead の最後まで一致している)
-                let can_grow = found.longer && seq.len() == self.typeahead.len();
-                let nowait = found
-                    .exact
-                    .is_some_and(|m| m.nowait && m.lhs.len() == seq.len());
-                if can_grow && !flush && !nowait {
-                    self.waiting_since = Some(Instant::now());
-                    return Action::None;
-                }
-                if let Some(m) = found.exact {
-                    depth += 1;
-                    if depth > MAX_MAP_DEPTH {
-                        self.clear_typeahead();
-                        self.status = t!(
-                            "Recursive mapping (check :vimrc; use noremap)",
-                            "マッピングが再帰しています (:vimrc を確認してください。noremap を使えます)"
-                        )
-                        .to_string();
-                        return Action::None;
-                    }
-                    self.typeahead.drain(..m.lhs.len());
-                    // 右辺が左辺で始まるときは、その最初のキーはマッピングしない (Vim と同じ)
-                    let starts_with_lhs = m.rhs.starts_with(&m.lhs);
-                    for (i, k) in m.rhs.iter().enumerate().rev() {
-                        self.typeahead.push_front(Queued {
-                            event: KeyEvent::new(k.code, k.mods),
-                            remap: !m.noremap && !(i == 0 && starts_with_lhs),
-                        });
-                    }
-                    continue;
-                }
-            }
-            self.waiting_since = None;
-            let Some(q) = self.typeahead.pop_front() else {
-                return Action::None;
-            };
-            let action = self.process_key(q.event);
-            self.sync_url_params();
-            self.sync_curl_view();
-            let action = match (action, self.clipboard.take()) {
-                (Action::None, Some(text)) => Action::Copy(text),
-                (action, _) => action,
-            };
-            if matches!(
-                action,
-                Action::EditConfig | Action::EditVimrc | Action::EditText { .. }
-            ) {
-                // エディタを開くときは残りのキーを捨てる (設定や内容が変わるため)
-                self.clear_typeahead();
-            }
-            if action != Action::None {
-                return action;
-            }
-        }
-    }
-
     fn clear_pending(&mut self) {
         self.keys.clear();
         self.operator = None;
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
-        self.typeahead.push_back(Queued {
-            event: key,
-            remap: true,
-        });
-        self.run_typeahead(false)
+        let action = self.process_key(key);
+        self.sync_url_params();
+        self.sync_curl_view();
+        match (action, self.clipboard.take()) {
+            (Action::None, Some(text)) => Action::Copy(text),
+            (action, _) => action,
+        }
     }
 
     fn process_key(&mut self, key: KeyEvent) -> Action {
@@ -1417,10 +1278,6 @@ impl App {
             C::AppOpenConfig => {
                 self.back_to_normal();
                 return Action::EditConfig;
-            }
-            C::AppOpenVimrc => {
-                self.back_to_normal();
-                return Action::EditVimrc;
             }
             C::EditorOpenExternal => return self.open_external(),
             C::EditorCopyField => return self.copy_field(),
@@ -1822,7 +1679,14 @@ impl App {
                 Action::None
             }
             "config" | "keymap" => Action::EditConfig,
-            "vimrc" => Action::EditVimrc,
+            "vimrc" => {
+                self.status = t!(
+                    "vimrc has been removed; use :config (config.jsonc) instead",
+                    "vimrc は廃止されました。:config (config.jsonc) を使ってください"
+                )
+                .to_string();
+                Action::None
+            }
             "e" | "edit" => self.open_external(),
             _ => {
                 self.status = tf!("Unknown command: :{cmd}", "不明なコマンド: :{cmd}");
@@ -2131,11 +1995,6 @@ impl App {
         }
         for key in &self.keys {
             shown.push_str(&key.short());
-        }
-        if self.waiting_since.is_some() {
-            for q in &self.typeahead {
-                shown.push_str(&KeyStroke::from_event(&q.event).short());
-            }
         }
         shown
     }
@@ -2859,8 +2718,9 @@ mod tests {
         assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::EditConfig);
         assert_eq!(app.mode, Mode::Normal);
         type_str(&mut app, ":vimrc");
-        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::EditVimrc);
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
         assert_eq!(app.mode, Mode::Normal);
+        assert!(app.status.contains("config.jsonc"), "{}", app.status);
     }
 
     #[test]
@@ -3294,139 +3154,6 @@ mod tests {
         // 続きが来なかった j は普通の文字として入力される
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(app.command.text(), "jxj");
-    }
-
-    fn app_with_vimrc(lines: &[&str]) -> App {
-        let mut app = app_with_config("{}");
-        app.set_vimrc(crate::vimrc::parse(lines).unwrap());
-        app
-    }
-
-    #[test]
-    fn vimrc_cmap_and_ignored_imap() {
-        let mut app = app_with_vimrc(&["imap jj <Esc>", "cmap jj <Esc>"]);
-        type_str(&mut app, ":x");
-        assert_eq!(app.command.text(), "x");
-        // 1 つ目の j は続きを待つ
-        type_str(&mut app, "j");
-        assert_eq!(app.command.text(), "x");
-        assert_eq!(app.pending_keys(), "j");
-        assert!(app.key_deadline().is_some());
-        type_str(&mut app, "j");
-        assert_eq!(app.mode, Mode::Normal);
-        assert_eq!(app.command.text(), "x");
-        assert_eq!(app.key_deadline(), None);
-
-        // 続きが別のキーなら j はそのまま入力される
-        type_str(&mut app, ":jkj");
-        assert_eq!(app.command.text(), "jk");
-        assert_eq!(app.mode, Mode::Command);
-        // タイムアウトでも j として入力される
-        assert_eq!(app.key_timeout(), Action::None);
-        assert_eq!(app.command.text(), "jkj");
-        assert_eq!(app.pending_keys(), "");
-        // Normal モードでは j はマッピングされない
-        app.handle_key(key(KeyCode::Esc));
-        type_str(&mut app, "jj");
-        assert_eq!(app.mode, Mode::Normal);
-        assert_eq!(app.key_deadline(), None);
-    }
-
-    #[test]
-    fn vimrc_leader_runs_command_line() {
-        let mut app = app_with_vimrc(&[
-            "let mapleader = ' '",
-            "nnoremap <Leader>w :w<CR>",
-            "nnoremap <Leader>q :wq<CR>",
-            "nnoremap q <Nop>",
-        ]);
-        app.handle_key(key(KeyCode::Char(' ')));
-        assert_eq!(app.pending_keys(), "<space>");
-        assert!(matches!(
-            app.handle_key(key(KeyCode::Char('w'))),
-            Action::Save(_)
-        ));
-        assert_eq!(app.mode, Mode::Normal);
-        assert_eq!(app.handle_key(key(KeyCode::Char('q'))), Action::None);
-        // Space の後のタイムアウトは Response ビューで既定の Space (右へ) として動く
-        app.set_response(Ok(sample_response("hello")));
-        app.focus = Focus::Response;
-        type_str(&mut app, "0 ");
-        app.key_timeout();
-        assert_eq!(app.response_body_view.cursor(), (0, 1));
-        app.handle_key(key(KeyCode::Char(' ')));
-        assert!(matches!(
-            app.handle_key(key(KeyCode::Char('q'))),
-            Action::SaveAndQuit(_)
-        ));
-    }
-
-    #[test]
-    fn vimrc_recursive_and_noremap() {
-        // map は展開後のキーにもマッピングを適用し、noremap は適用しない
-        let mut app = app_with_vimrc(&["nmap X Y", "nmap Y $", "nnoremap Z X"]);
-        app.set_response(Ok(sample_response("hello world")));
-        app.focus = Focus::Response;
-        type_str(&mut app, "X");
-        assert_eq!(app.response_body_view.cursor(), (0, 10));
-        type_str(&mut app, "0Z");
-        // Z → X (マッピングしない) → X は未割り当てなので動かない
-        assert_eq!(app.response_body_view.cursor(), (0, 0));
-
-        // 右辺が左辺で始まるときは、最初のキーを再びマッピングしない
-        let mut app = app_with_vimrc(&["nmap l lj"]);
-        app.set_response(Ok(sample_response("hello\nworld")));
-        app.focus = Focus::Response;
-        type_str(&mut app, "0l");
-        assert_eq!(app.response_body_view.cursor(), (1, 1));
-
-        // 無限に再帰するマッピングは止める
-        let mut app = app_with_vimrc(&["nmap a b", "nmap b a"]);
-        type_str(&mut app, "a");
-        assert!(app.status.contains("Recursive"), "{}", app.status);
-        assert!(!app.has_queued_keys());
-    }
-
-    #[test]
-    fn vimrc_multiple_actions_are_resumed() {
-        // 1 つのマッピングで保存と送信: 最初の Action で止まり、残りは resume_keys で
-        let mut app = app_with_vimrc(&["nnoremap S :w<CR><C-r>"]);
-        assert!(matches!(
-            app.handle_key(key(KeyCode::Char('S'))),
-            Action::Save(_)
-        ));
-        assert!(app.has_queued_keys());
-        assert!(matches!(app.resume_keys(), Action::Send(_)));
-        assert!(!app.has_queued_keys());
-    }
-
-    #[test]
-    fn vimrc_modes() {
-        let mut app = app_with_vimrc(&[
-            "vnoremap Y y",
-            "onoremap L $",
-            "cnoremap <C-a> config",
-            "map! <C-l> !",
-            "set notimeout",
-        ]);
-        app.set_response(Ok(sample_response("http://a")));
-        app.focus = Focus::Response;
-        // オペレータの後: yL で行末までヤンク
-        type_str(&mut app, "0wy");
-        assert_eq!(copied(app.handle_key(key(KeyCode::Char('L')))), "://a");
-        // : コマンドライン (cnoremap / map! の両方が効く)
-        type_str(&mut app, ":");
-        app.handle_key(ctrl('a'));
-        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::EditConfig);
-        type_str(&mut app, ":q");
-        app.handle_key(ctrl('l'));
-        assert_eq!(app.command.text(), "q!");
-        app.handle_key(key(KeyCode::Esc));
-        // Visual
-        type_str(&mut app, "0vl");
-        assert_eq!(copied(app.handle_key(key(KeyCode::Char('Y')))), "ht");
-        // notimeout: 待ち時間なし (続きのキーが無いマッピングでは待たない)
-        assert_eq!(app.key_deadline(), None);
     }
 
     #[test]
