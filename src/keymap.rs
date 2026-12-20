@@ -105,30 +105,12 @@ commands! {
     VimMoveToLineEnd => "vim::MoveToLineEnd", "(motion) End of the line", "(モーション) 行末へ";
     VimMoveToTop => "vim::MoveToTop", "(motion) First line", "(モーション) 先頭行へ";
     VimMoveToBottom => "vim::MoveToBottom", "(motion) Last line", "(モーション) 最終行へ";
-    VimInsert => "vim::Insert", "Enter Insert mode at the cursor", "カーソル位置で Insert モードへ";
-    VimAppend => "vim::Append", "Enter Insert mode after the cursor", "カーソルの後ろで Insert モードへ";
-    VimInsertAtLineStart => "vim::InsertAtLineStart", "Enter Insert mode at the start of the line", "行頭で Insert モードへ";
-    VimAppendAtLineEnd => "vim::AppendAtLineEnd", "Enter Insert mode at the end of the line", "行末で Insert モードへ";
-    VimOpenLineBelow => "vim::OpenLineBelow", "Open a line below and enter Insert mode", "下に行を追加して Insert モードへ";
-    VimOpenLineAbove => "vim::OpenLineAbove", "Open a line above and enter Insert mode", "上に行を追加して Insert モードへ";
-    VimDeleteChar => "vim::DeleteChar", "Delete the character under the cursor", "カーソル位置の 1 文字を削除";
-    VimDeleteCharBefore => "vim::DeleteCharBefore", "Delete the character before the cursor", "カーソルの前の 1 文字を削除";
-    VimDeleteToLineEnd => "vim::DeleteToLineEnd", "Delete to the end of the line", "行末まで削除";
-    VimChangeToLineEnd => "vim::ChangeToLineEnd", "Delete to the end of the line and enter Insert mode", "行末まで削除して Insert モードへ";
-    VimSubstituteChar => "vim::SubstituteChar", "Delete one character and enter Insert mode", "1 文字削除して Insert モードへ";
-    VimSubstituteLine => "vim::SubstituteLine", "Clear the line and enter Insert mode", "行を消して Insert モードへ";
     VimYankLine => "vim::YankLine", "Yank the line", "行をヤンク";
-    VimPasteAfter => "vim::PasteAfter", "Paste the yanked text after the cursor", "ヤンクした内容を後ろに貼り付け";
-    VimPasteBefore => "vim::PasteBefore", "Paste the yanked text before the cursor", "ヤンクした内容を前に貼り付け";
-    VimUndo => "vim::Undo", "Undo", "元に戻す";
-    VimReplaceChar => "vim::ReplaceChar", "Replace one character with the next key pressed", "次に押した文字で 1 文字置換";
-    VimDelete => "vim::Delete", "(operator) Delete. Follow with a motion, or the same key for the whole line", "(オペレータ) 削除。続けてモーション、同じキーで行ごと";
-    VimChange => "vim::Change", "(operator) Delete and enter Insert mode", "(オペレータ) 削除して Insert モードへ";
     VimYank => "vim::Yank", "(operator) Yank and copy to the clipboard. In Visual mode, applies to the selection", "(オペレータ) ヤンクしてクリップボードにコピー。Visual モードでは選択範囲が対象";
     VimVisual => "vim::Visual", "Start / end Visual mode (character-wise selection)", "Visual モード (文字単位の選択) を開始 / 終了";
     VimVisualLine => "vim::VisualLine", "Start / end Visual mode (line-wise selection)", "Visual モード (行単位の選択) を開始 / 終了";
     VimVisualSwapEnds => "vim::VisualSwapEnds", "(Visual) Move the cursor to the other end of the selection", "(Visual) 選択範囲の反対側の端へカーソルを移す";
-    VimNormalMode => "vim::NormalMode", "Leave Insert / Visual mode and return to Normal mode", "Insert / Visual モードを抜けて Normal モードへ";
+    VimNormalMode => "vim::NormalMode", "Leave Visual mode and return to Normal mode", "Visual モードを抜けて Normal モードへ";
 
     EditorBackspace => "editor::Backspace", "Delete the previous character", "前の 1 文字を削除";
     EditorDelete => "editor::Delete", "Delete the character under the cursor", "カーソル位置の 1 文字を削除";
@@ -141,9 +123,16 @@ commands! {
     EditorMoveToLineEnd => "editor::MoveToLineEnd", "End of the line", "行末へ";
     EditorKillToLineEnd => "editor::KillToLineEnd", "Delete to the end of the line", "行末まで削除";
     EditorClear => "editor::Clear", "Clear all input", "入力内容をすべて消す";
-    EditorNewline => "editor::Newline", "Insert a newline", "改行";
-    EditorInsertTab => "editor::InsertTab", "Insert 2 spaces (multi-line fields only)", "半角スペース 2 つを挿入 (複数行欄のみ)";
     EditorOpenExternal => "editor::OpenExternal", "Open the focused text field (URL / Params / Headers / Body) in $EDITOR and apply it when the editor closes (same as :edit)", "選択中のテキスト欄 (URL / Params / Headers / Body) を $EDITOR で開き、閉じたら反映する (:edit と同じ)";
+    EditorCopyField => "editor::CopyField", "Copy the whole text field to the clipboard", "テキスト欄の全文をクリップボードにコピー";
+    EditorScrollDown => "editor::ScrollDown", "Scroll the text field down one line", "テキスト欄を 1 行下へスクロール";
+    EditorScrollUp => "editor::ScrollUp", "Scroll the text field up one line", "テキスト欄を 1 行上へスクロール";
+    EditorHalfPageDown => "editor::HalfPageDown", "Scroll the text field half a page down", "テキスト欄を半ページ下へ";
+    EditorHalfPageUp => "editor::HalfPageUp", "Scroll the text field half a page up", "テキスト欄を半ページ上へ";
+    EditorPageDown => "editor::PageDown", "Scroll the text field one page down", "テキスト欄を 1 ページ下へ";
+    EditorPageUp => "editor::PageUp", "Scroll the text field one page up", "テキスト欄を 1 ページ上へ";
+    EditorScrollToTop => "editor::ScrollToTop", "Scroll the text field to the top", "テキスト欄の先頭へ";
+    EditorScrollToBottom => "editor::ScrollToBottom", "Scroll the text field to the bottom", "テキスト欄の末尾へ";
 
     CommandCancel => "command::Cancel", "Close the command line", "コマンドラインを閉じる";
     CommandExecute => "command::Execute", "Run the command", "コマンドを実行";
@@ -155,7 +144,6 @@ commands! {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ctx {
     Normal,
-    Insert,
     Visual,
     Command,
     Rename,
@@ -172,9 +160,8 @@ pub enum Ctx {
 }
 
 impl Ctx {
-    pub const ALL: [Ctx; 15] = [
+    pub const ALL: [Ctx; 14] = [
         Ctx::Normal,
-        Ctx::Insert,
         Ctx::Visual,
         Ctx::Command,
         Ctx::Rename,
@@ -193,7 +180,6 @@ impl Ctx {
     pub fn name(self) -> &'static str {
         match self {
             Ctx::Normal => "Normal",
-            Ctx::Insert => "Insert",
             Ctx::Visual => "Visual",
             Ctx::Command => "Command",
             Ctx::Rename => "Rename",
@@ -213,13 +199,9 @@ impl Ctx {
     pub fn description(self) -> &'static str {
         match self {
             Ctx::Normal => t!("NORMAL mode", "NORMAL モード"),
-            Ctx::Insert => t!(
-                "INSERT mode (editing a text field)",
-                "INSERT モード (テキスト欄を編集中)"
-            ),
             Ctx::Visual => t!(
-                "VISUAL mode (selecting text; the text cannot be changed)",
-                "VISUAL モード (文字を選択中。文字列は変更できない)"
+                "VISUAL mode (selecting text in cURL / Response)",
+                "VISUAL モード (cURL / Response で文字を選択中)"
             ),
             Ctx::Command => t!("Typing in the : command line", ": コマンドラインに入力中"),
             Ctx::Rename => t!("Renaming a request", "リクエスト名を変更中"),
@@ -228,12 +210,12 @@ impl Ctx {
                 "ヘルプを表示中 (割り当てのないキーはヘルプを閉じる)"
             ),
             Ctx::TextInput => t!(
-                "Typing text (any of Insert / Command / Rename)",
-                "文字を入力中 (Insert / Command / Rename のどれか)"
+                "Typing text (Command or Rename)",
+                "文字を入力中 (Command / Rename のどちらか)"
             ),
             Ctx::Collection => t!(
-                "Collection pane is focused (in Normal / Insert / Visual)",
-                "Collection ペインを選択中 (Normal / Insert / Visual のとき)"
+                "Collection pane is focused (in Normal / Visual)",
+                "Collection ペインを選択中 (Normal / Visual のとき)"
             ),
             Ctx::Url => t!(
                 "URL pane is focused (same as above)",
@@ -252,16 +234,16 @@ impl Ctx {
                 "Response ペインで Preview タブ (HTML プレビュー) を表示中"
             ),
             Ctx::Editor => t!(
-                "An editable text field (URL / Params / Headers / Body) is focused",
-                "編集できるテキスト欄 (URL / Params / Headers / Body) を選択中"
+                "A text field edited in $EDITOR (URL / Params / Headers / Body) is focused",
+                "$EDITOR で編集するテキスト欄 (URL / Params / Headers / Body) を選択中"
             ),
             Ctx::TextView => t!(
                 "Read-only text (cURL tab / Body and Headers tabs of Response) is focused",
                 "読み取り専用のテキスト (cURL タブ / Response の Body・Headers タブ) を選択中"
             ),
             Ctx::Operator => t!(
-                "Waiting for a motion after an operator such as d / c / y",
-                "d / c / y などオペレータの後のモーション待ち"
+                "Waiting for a motion after the yank operator (y)",
+                "ヤンクオペレータ (y) の後のモーション待ち"
             ),
         }
     }
@@ -727,51 +709,36 @@ pub const DEFAULTS: &[(&str, &[(&str, Command)])] = &[
     (
         "Normal && Editor",
         &[
-            ("h", Command::VimMoveLeft),
-            ("left", Command::VimMoveLeft),
-            ("backspace", Command::VimMoveLeft),
-            ("l", Command::VimMoveRight),
-            ("right", Command::VimMoveRight),
-            ("space", Command::VimMoveRight),
-            ("k", Command::VimMoveUp),
-            ("up", Command::VimMoveUp),
-            ("j", Command::VimMoveDown),
-            ("down", Command::VimMoveDown),
-            ("w", Command::VimMoveWordForward),
-            ("b", Command::VimMoveWordBackward),
-            ("e", Command::VimMoveWordEnd),
-            ("0", Command::VimMoveToLineStart),
-            ("home", Command::VimMoveToLineStart),
-            ("^", Command::VimMoveToFirstNonBlank),
-            ("$", Command::VimMoveToLineEnd),
-            ("end", Command::VimMoveToLineEnd),
-            ("g g", Command::VimMoveToTop),
-            ("shift-g", Command::VimMoveToBottom),
-            ("i", Command::VimInsert),
-            ("a", Command::VimAppend),
-            ("shift-i", Command::VimInsertAtLineStart),
-            ("shift-a", Command::VimAppendAtLineEnd),
-            ("enter", Command::VimAppendAtLineEnd),
-            ("o", Command::VimOpenLineBelow),
-            ("shift-o", Command::VimOpenLineAbove),
-            ("x", Command::VimDeleteChar),
-            ("delete", Command::VimDeleteChar),
-            ("shift-x", Command::VimDeleteCharBefore),
-            ("shift-d", Command::VimDeleteToLineEnd),
-            ("shift-c", Command::VimChangeToLineEnd),
-            ("s", Command::VimSubstituteChar),
-            ("shift-s", Command::VimSubstituteLine),
-            ("shift-y", Command::VimYankLine),
-            ("p", Command::VimPasteAfter),
-            ("shift-p", Command::VimPasteBefore),
-            ("u", Command::VimUndo),
-            ("r", Command::VimReplaceChar),
-            ("d", Command::VimDelete),
-            ("c", Command::VimChange),
-            ("y", Command::VimYank),
-            ("v", Command::VimVisual),
-            ("shift-v", Command::VimVisualLine),
+            ("i", Command::EditorOpenExternal),
+            ("a", Command::EditorOpenExternal),
+            ("shift-i", Command::EditorOpenExternal),
+            ("shift-a", Command::EditorOpenExternal),
+            ("enter", Command::EditorOpenExternal),
+            ("o", Command::EditorOpenExternal),
+            ("shift-o", Command::EditorOpenExternal),
+            ("s", Command::EditorOpenExternal),
+            ("shift-s", Command::EditorOpenExternal),
+            ("c", Command::EditorOpenExternal),
+            ("shift-c", Command::EditorOpenExternal),
             ("ctrl-g", Command::EditorOpenExternal),
+            ("y", Command::EditorCopyField),
+            ("shift-y", Command::EditorCopyField),
+            ("j", Command::EditorScrollDown),
+            ("down", Command::EditorScrollDown),
+            ("ctrl-e", Command::EditorScrollDown),
+            ("k", Command::EditorScrollUp),
+            ("up", Command::EditorScrollUp),
+            ("ctrl-y", Command::EditorScrollUp),
+            ("ctrl-d", Command::EditorHalfPageDown),
+            ("ctrl-u", Command::EditorHalfPageUp),
+            ("ctrl-f", Command::EditorPageDown),
+            ("pagedown", Command::EditorPageDown),
+            ("ctrl-b", Command::EditorPageUp),
+            ("pageup", Command::EditorPageUp),
+            ("g g", Command::EditorScrollToTop),
+            ("home", Command::EditorScrollToTop),
+            ("shift-g", Command::EditorScrollToBottom),
+            ("end", Command::EditorScrollToBottom),
         ],
     ),
     // 読み取り専用のテキスト: 移動と選択・ヤンクだけ (Response のスクロールより優先する)
@@ -865,17 +832,8 @@ pub const DEFAULTS: &[(&str, &[(&str, Command)])] = &[
             ("end", Command::EditorMoveToLineEnd),
             ("ctrl-k", Command::EditorKillToLineEnd),
             ("ctrl-u", Command::EditorClear),
-            ("enter", Command::EditorNewline),
         ],
     ),
-    (
-        "Insert",
-        &[
-            ("escape", Command::VimNormalMode),
-            ("tab", Command::EditorInsertTab),
-        ],
-    ),
-    ("Insert && Url", &[("enter", Command::VimNormalMode)]),
     (
         "Command",
         &[
@@ -1092,7 +1050,7 @@ mod tests {
         assert!(m("Normal"));
         assert!(m("Normal && Url"));
         assert!(!m("Normal && Collection"));
-        assert!(m("Insert || Url"));
+        assert!(m("Visual || Url"));
         assert!(m("Normal && !(Collection || Response)"));
         assert!(!m("!Normal"));
         assert!(ContextExpr::parse("Nomal").unwrap_err().contains("Nomal"));
@@ -1121,7 +1079,15 @@ mod tests {
         assert_eq!(km.lookup(url, &keys("g")), Lookup::Pending);
         assert_eq!(
             km.lookup(url, &keys("g g")),
-            found(Command::VimMoveToTop, false)
+            found(Command::EditorScrollToTop, false)
+        );
+        assert_eq!(
+            km.lookup(url, &keys("i")),
+            found(Command::EditorOpenExternal, false)
+        );
+        assert_eq!(
+            km.lookup(url, &keys("y")),
+            found(Command::EditorCopyField, false)
         );
         assert_eq!(km.lookup(normal, &keys("x")), Lookup::None);
         // タブ移動は Request / Response の Tab / Shift+Tab のみ
@@ -1149,16 +1115,18 @@ mod tests {
         assert_eq!(km.lookup(request, &keys("m")), Lookup::None);
         assert_eq!(km.lookup(collection, &keys("m")), Lookup::None);
         // 修飾キーだけ違う特殊キーは、修飾キーなしとして扱う
-        let insert = ContextSet::default().with(Ctx::Insert).with(Ctx::TextInput);
+        let cmd = ContextSet::default()
+            .with(Ctx::Command)
+            .with(Ctx::TextInput);
         assert_eq!(
-            km.lookup(insert, &keys("shift-enter")),
-            found(Command::EditorNewline, false)
+            km.lookup(cmd, &keys("shift-enter")),
+            found(Command::CommandExecute, false)
         );
         assert_eq!(
-            km.lookup(insert, &keys("tab")),
-            found(Command::EditorInsertTab, false)
+            km.lookup(request, &keys("shift-tab")),
+            found(Command::TabPrev, false)
         );
-        assert_eq!(km.lookup(insert, &keys("shift-tab")), Lookup::None);
+        assert_eq!(km.lookup(url, &keys("shift-tab")), Lookup::None);
     }
 
     #[test]

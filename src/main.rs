@@ -380,8 +380,8 @@ async fn run(
 
     let mut cursor_mode = None;
     'main: loop {
-        // Vim と同じく Normal はブロック、Insert 系はバーのカーソルにする
-        let insert_like = matches!(app.mode, Mode::Editing | Mode::Rename | Mode::Command);
+        // Command / Rename はバー、それ以外はブロックのカーソルにする
+        let insert_like = matches!(app.mode, Mode::Rename | Mode::Command);
         if cursor_mode != Some(insert_like) {
             let style = if insert_like {
                 SetCursorStyle::SteadyBar

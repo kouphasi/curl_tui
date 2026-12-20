@@ -1,4 +1,4 @@
-//! vimrc ファイル (`~/.config/curl_tui/vimrc`): Vim の `imap jj <Esc>` のような
+//! vimrc ファイル (`~/.config/curl_tui/vimrc`): Vim の `nnoremap <Leader>w :w<CR>` のような
 //! map 系コマンドで、押したキー列を別のキー列に置き換える。
 //!
 //! キーマップ ([`crate::keymap`]) が「キー → コマンド」なのに対し、こちらは Vim と同じく
@@ -133,7 +133,6 @@ pub fn template() -> String {
             "\" Lines starting with \" are comments. Remove the leading \" of an example to enable it.",
             "\"",
             "\" Examples:",
-            "\"imap jj <Esc>",
             "\"let mapleader = ' '",
             "\"nnoremap <Leader>w :w<CR>",
             "\"nnoremap <Leader>s <C-r>",
@@ -143,13 +142,13 @@ pub fn template() -> String {
             "\" ==== Reference ====",
             "\" The right-hand side is the keys to press instead, so anything you can type works,",
             "\" including : commands (:w<CR>) and keys bound in \"keymap\" of config.jsonc.",
-            "\"   imap / inoremap      Insert mode",
             "\"   nmap / nnoremap      Normal mode",
-            "\"   vmap / xmap / vnoremap / xnoremap   Visual mode",
-            "\"   omap / onoremap      after an operator (d / c / y)",
+            "\"   vmap / xmap / vnoremap / xnoremap   Visual mode (cURL / Response)",
+            "\"   omap / onoremap      after the yank operator (y)",
             "\"   cmap / cnoremap      : command line and the rename prompt",
             "\"   map / noremap        Normal + Visual + operator",
-            "\"   map! / noremap!      Insert + command line",
+            "\"   map! / noremap!      : command line and the rename prompt (same as cmap)",
+            "\"   imap / inoremap      accepted without error, but has no effect (text fields use $EDITOR)",
             "\"   *unmap {lhs}         remove a mapping written earlier (nunmap, iunmap, unmap!, ...)",
             "\"   {rhs} = <Nop>        make the key do nothing",
             "\" map applies mappings again to the result; noremap does not.",
@@ -165,7 +164,6 @@ pub fn template() -> String {
             "\" \" で始まる行はコメントです。例の先頭の \" を外すと有効になります。",
             "\"",
             "\" 例:",
-            "\"imap jj <Esc>",
             "\"let mapleader = ' '",
             "\"nnoremap <Leader>w :w<CR>",
             "\"nnoremap <Leader>s <C-r>",
@@ -175,13 +173,13 @@ pub fn template() -> String {
             "\" ==== リファレンス ====",
             "\" 右辺は代わりに押すキー列なので、: コマンド (:w<CR>) や config.jsonc の \"keymap\" で",
             "\" 割り当てたキーも含め、手で打てるものは何でも書けます。",
-            "\"   imap / inoremap      Insert モード",
             "\"   nmap / nnoremap      Normal モード",
-            "\"   vmap / xmap / vnoremap / xnoremap   Visual モード",
-            "\"   omap / onoremap      オペレータ (d / c / y) の後",
+            "\"   vmap / xmap / vnoremap / xnoremap   Visual モード (cURL / Response)",
+            "\"   omap / onoremap      ヤンクオペレータ (y) の後",
             "\"   cmap / cnoremap      : コマンドラインとリクエスト名の入力欄",
             "\"   map / noremap        Normal + Visual + オペレータの後",
-            "\"   map! / noremap!      Insert + コマンドライン",
+            "\"   map! / noremap!      : コマンドラインとリクエスト名の入力欄 (cmap と同じ)",
+            "\"   imap / inoremap      エラーにせず読み込むが効果なし (テキスト欄は $EDITOR で編集)",
             "\"   *unmap {lhs}         前に書いたマッピングを取り消す (nunmap, iunmap, unmap! など)",
             "\"   {rhs} = <Nop>        そのキーで何もしない",
             "\" map は展開後のキーにもマッピングを適用し、noremap は適用しません。",
@@ -710,8 +708,8 @@ mod tests {
             .filter_map(|l| l.strip_prefix('"'))
             .filter(|l| !l.is_empty() && !l.starts_with(' '))
             .collect();
-        assert_eq!(examples.len(), 6);
-        assert_eq!(parse(&examples).unwrap().maps.len(), 4);
+        assert_eq!(examples.len(), 5);
+        assert_eq!(parse(&examples).unwrap().maps.len(), 3);
     }
 
     #[test]

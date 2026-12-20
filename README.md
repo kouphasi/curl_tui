@@ -9,20 +9,19 @@ Rust で作った Postman 風の TUI HTTP クライアントです。
 ## 機能
 
 - メソッド切り替え (GET / POST / PUT / PATCH / DELETE / HEAD / OPTIONS)
-- URL・クエリパラメータ・ヘッダ・ボディの編集 (`#` で始まる行は無効化、URL 欄と Params 欄のクエリは双方向に自動同期)
-- 外部エディタでの編集 (`Ctrl+G` で選択中の欄を `$EDITOR` (nvim など) で開き、保存して閉じると反映。lazygit と同じ方式)
+- URL・クエリパラメータ・ヘッダ・ボディを外部エディタ (`$EDITOR`、nvim など) で編集 (`i` / `Enter` / `Ctrl+G` / `:edit` で開き、保存して閉じると反映。`#` で始まる行は無効化、URL 欄と Params 欄のクエリは双方向に自動同期)
 - Params / Headers / Body の書式チェック (エディタを閉じた後と送信前。壊れた JSON や `:` のないヘッダ行などを行番号付きで知らせる)
 - 非同期送信 (UI をブロックしない / スピナー表示 / 30 秒タイムアウト)
 - レスポンスのステータス・所要時間・サイズ・ヘッダ表示、JSON の自動整形
 - HTML レスポンスのプレビュー (Preview タブ。ヘッドレス Chromium で描画し、kitty graphics protocol で端末に表示)
 - リクエストに対応する curl コマンドの表示 (cURL タブ、bash / zsh / sh 向け)
-- Visual モードでの文字選択とクリップボードへのコピー (`v` / `V` → `y`。cURL タブやレスポンスの Body / Headers でも可)
+- クリップボードへのコピー (テキスト欄は `y` で全文コピー、cURL タブとレスポンスの Body / Headers は Visual モード `v` / `V` → `y` や `yy` などで選択コピー)
 - コレクション管理 (新規 / 複製 / 削除 / 名前変更) と JSON ファイルへの保存
 - キーバインドのカスタマイズ (JSONC の設定ファイル。`:config` でエディタが開き、保存して閉じると反映)
-- Vim 形式のキーマッピング (`~/.config/curl_tui/vimrc` に `imap jj <Esc>` のように書ける。`:vimrc` で編集)
+- Vim 形式のキーマッピング (`~/.config/curl_tui/vimrc` に `nnoremap <Leader>w :w<CR>` のように書ける。`:vimrc` で編集)
 - 表示言語は英語 (既定) / 日本語 (設定ファイルに `"lang": "ja"`)
-- マウス操作 (クリックでペイン / リクエスト / タブ / カーソル位置を選択、ホイールでスクロール)
-- ブラケットペースト対応、日本語などの全角文字の入力に対応
+- マウス操作 (クリックでペイン / リクエスト / タブを選択、cURL / Response ビューではカーソル位置を選択、ホイールでスクロール)
+- ブラケットペースト対応、日本語などの全角文字の入力に対応 (`:` コマンドライン・リクエスト名の入力)
 
 ## インストール
 
@@ -57,8 +56,7 @@ cargo run --release -- my_api.json    # 保存先ファイルを指定
 
 ### キー操作
 
-Vim 風の操作感になっています。モードは **NORMAL** / **INSERT** / **COMMAND** の 3 つで、
-Normal はブロックカーソル、Insert はバーカーソルで表示されます。
+Vim 風の操作感になっています。テキスト欄 (URL / Params / Headers / Body) の編集はすべて外部エディタ (`$EDITOR`、nvim など) で行います。モードは **NORMAL** / **VISUAL** (cURL・Response 用) / **COMMAND** で、コマンドラインとリクエスト名入力はバーカーソル、それ以外はブロックカーソルで表示されます。
 
 #### 全体
 
@@ -72,7 +70,7 @@ Normal はブロックカーソル、Insert はバーカーソルで表示され
 | `m` / `M` | (URL ペイン) メソッド切り替え |
 | `Tab` / `Shift+Tab` | タブ切り替え (Request / Response ペイン) |
 | `?` | ヘルプ |
-| `Ctrl+G` / `:edit` (`:e`) | 選択中のテキスト欄 (URL / Params / Headers / Body) を `$EDITOR` で開き、保存して閉じると反映 (`u` で元に戻せる) |
+| `i` / `Enter` / `Ctrl+G` / `:edit` (`:e`) | 選択中のテキスト欄 (URL / Params / Headers / Body) を `$EDITOR` で開き、保存して閉じると反映 |
 | `:config` | キーバインドの設定ファイルをエディタで開く |
 | `:vimrc` | Vim 形式のマッピング (vimrc) をエディタで開く |
 | `q` / `Ctrl+C` | 終了 |
@@ -84,8 +82,8 @@ Normal はブロックカーソル、Insert はバーカーソルで表示され
 | ペインをクリック | そのペインにフォーカス |
 | Collection のリクエストをクリック | リクエストを選択 |
 | タブ (Params / Headers / Body / cURL、Body / Headers / Preview) をクリック | タブ切り替え |
-| テキスト欄 (URL / Params / Headers / Body / cURL、Response の Body / Headers) をクリック | クリックした位置にカーソルを移動 |
-| Response / cURL タブ上でホイール | スクロール |
+| cURL タブ・Response の Body / Headers をクリック | クリックした位置にカーソルを移動 |
+| Request / Response 上でホイール | スクロール |
 
 マウス操作を受け取るため、端末の文字選択 (コピー) は `Shift` を押しながらドラッグしてください
 (端末によっては `Option` / `Alt`)。
@@ -99,23 +97,22 @@ Collection から `Ctrl+L` で戻ると、直前にいた右側のペインに�
 
 #### テキスト欄 (URL / Params / Headers / Body)
 
+テキスト欄にはカーソルを表示せず、編集はすべて `$EDITOR` で行います。
+
 | キー | 動作 |
 | --- | --- |
-| `h` `j` `k` `l`, `w` `b` `e`, `0` `^` `$`, `gg` `G` | カーソル移動 |
-| `i` `a` `I` `A` `o` `O` (`Enter` = `A`) | Insert モードへ (`Esc` で Normal に戻る) |
-| `x` `X` `s` `S` `D` `C` `r{文字}` | 1 文字削除 / 置換 / 行末まで削除 など |
-| `d` `c` `y` + モーション | `dw` `cw` `d$` `dj` `dgg` `dd` `cc` `yy` など |
-| `p` / `P`, `Y` | 貼り付け (後 / 前)、行ヤンク |
-| `v` / `V` | Visual モード (文字単位 / 行単位) で選択。`y` でクリップボードにコピー |
-| `u` | 元に戻す (Insert 1 回分をまとめて戻す) |
-| `Ctrl+G` (Normal 中) / `:edit` | 欄の内容を `$EDITOR` で開く。保存して閉じると反映 (`u` で編集前に戻せる)。Body は中身に応じて `.json` / `.html` / `.xml` の一時ファイルになるのでハイライトが効く |
-| `Tab` (Insert 中) | 半角スペース 2 つを挿入 (Params / Headers / Body のみ) |
-| `Ctrl+W` / `Ctrl+H` (Insert 中) | 直前の単語 / 1 文字を削除 |
-| `Ctrl+A` / `Ctrl+E` / `Ctrl+K` / `Ctrl+U` (Insert 中) | 行頭 / 行末 / 行末まで削除 / 全消去 |
+| `i` `a` `I` `A` `o` `O` `s` `S` `c` `C` `Enter` `Ctrl+G` / `:edit` | 欄の内容を `$EDITOR` で開く。保存して閉じると反映。Body は中身に応じて `.json` / `.html` / `.xml` の一時ファイルになるのでハイライトが効く |
+| `y` / `Y` | 欄の全文をクリップボードにコピー |
+| `j` `k` / `↓` `↑` / `Ctrl+E` `Ctrl+Y` | (Params / Headers / Body) 1 行スクロール |
+| `Ctrl+D` / `Ctrl+U`, `Ctrl+F` / `Ctrl+B` (`PgDn` / `PgUp`) | (Params / Headers / Body) 半ページ / 1 ページ送り |
+| `gg` / `G` (`Home` / `End`) | (Params / Headers / Body) 先頭 / 末尾へ |
 
-#### 選択とコピー (Visual モード)
+- URL 欄は 1 行のため先頭から表示し、はみ出した部分は切り捨てます (全文は `$EDITOR` か cURL タブで確認できます)。
+- Params / Headers / Body をスクロールした状態で `$EDITOR` を開くと、表示中の先頭行から開きます (書式エラーがある場合はエラーの行から開きます)。
 
-URL / Params / Headers / Body に加えて、編集できない cURL タブと Response の Body / Headers タブでも使えます。
+#### 選択とコピー (Visual モード: cURL / Response)
+
+編集できない cURL タブと Response の Body / Headers タブで使えます。
 
 | キー | 動作 |
 | --- | --- |
@@ -126,10 +123,7 @@ URL / Params / Headers / Body に加えて、編集できない cURL タブと R
 | `Esc` | 選択を解除 |
 
 - キーは設定ファイルで変えられます (コンテキスト `Visual` / `TextView`、コマンド `vim::Visual` / `vim::VisualLine` / `vim::VisualSwapEnds` / `vim::Yank`)。
-- Visual モードでは文字列を変更できません (`x` `d` `c` などは無視されます)。
-- Normal モードの `yy` `yw` `y$` `Y` などのヤンクもクリップボードにコピーされます (`d` / `x` での削除はコピーされません)。
-- cURL タブと Response の Body / Headers タブは読み取り専用です。カーソル移動・選択・ヤンクだけができ、
-  `x` `r` `i` `p` などの文字列を変えるキーは無視されます。
+- Normal モードの `yy` `yw` `y$` `Y` などのヤンクもクリップボードにコピーされます。
 - コピーは OS のコピーコマンド (macOS: `pbcopy`、Wayland: `wl-copy`、X11: `xclip` / `xsel`) と、
   端末への OSC 52 エスケープシーケンスの両方で行います。SSH 越しや Windows では OSC 52 に対応した端末
   (kitty / Ghostty / WezTerm / iTerm2 / Windows Terminal など) が必要です。tmux では `set -g set-clipboard on` にしてください。
@@ -150,7 +144,7 @@ URL / Params / Headers / Body に加えて、編集できない cURL タブと R
 | `Tab` / `Shift+Tab` | (Response) Body / Headers / Preview タブ切り替え (Preview は HTML のときだけ) |
 | `+` / `-` / `0` | (Preview タブ) 拡大 / 縮小 / 倍率リセット |
 
-入力途中のキー (`d`, `g`, `^W` など) はヘッダ行の右端に表示されます。`Esc` で取り消せます。
+入力途中のキー (`y`, `g`, `^W` など) はヘッダ行の右端に表示されます。`Esc` で取り消せます。
 
 ## 表示言語
 
@@ -191,10 +185,6 @@ GUI のエディタを使う場合は、`EDITOR="code --wait"` のように閉�
         "space w": "app::Save",  // Space → w で保存
         "q": null                // q では終了しない
       }
-    },
-    {
-      "context": "Insert",
-      "bindings": { "j k": "vim::NormalMode" }  // jk で Normal モードへ
     }
   ]
 }
@@ -202,9 +192,13 @@ GUI のエディタを使う場合は、`EDITOR="code --wait"` のように閉�
 
 - 設定は既定のキーバインドに追加・上書きされます。同じキーが複数当てはまるときは後に書いたものが優先です
 - `null` を指定すると、そのキーの割り当てを無効にできます
-- `"context"` は `Normal` / `Insert` / `Collection` / `Url` / `Request` / `Response` / `Editor` などの名前を
+- `"context"` は `Normal` / `Visual` / `Collection` / `Url` / `Request` / `Response` / `Editor` / `TextView` などの名前を
   `&&` `||` `!` `( )` で組み合わせて書きます (例: `"Normal && Collection"`)。省略するとどこでも有効です
 - キーは `ctrl-r` / `shift-g` / `escape` / `f5` のように書き、続けて押すキーは `"g g"` のように空白で区切ります
+
+> **0.4.0 の破壊的変更**: TUI 内の Insert モードとテキスト欄の Vim 編集を廃止し、編集を外部エディタ (`$EDITOR`) に一本化しました。
+> これに伴い、コンテキスト `Insert` とコマンド `vim::Insert*` / `vim::Append*` / `vim::OpenLine*` / `vim::Delete*` / `vim::Change*` / `vim::Substitute*` / `vim::Paste*` / `vim::Undo` / `vim::ReplaceChar` / `editor::Newline` / `editor::InsertTab` を削除しています。
+> `config.jsonc` にこれらが書かれていると起動時・再読込時にエラー (`unknown context` / `unknown command`) が出るため、設定から削除してください。
 
 コンテキスト・コマンド名とその動作・既定のキーバインドの一覧は、設定ファイルの後半にコメントで入っています
 (`:config` で開くたびに最新の内容に更新されます)。既定のキーバインドは設定と同じ書式なので、
@@ -224,7 +218,6 @@ TUI で `:vimrc` を実行するとエディタで開き、保存して閉じる
 
 ```vim
 " コメント
-imap jj <Esc>
 let mapleader = ' '
 nnoremap <Leader>w :w<CR>
 nnoremap <Leader>s <C-r>
@@ -235,13 +228,13 @@ set timeoutlen=500
 
 | コマンド | 有効なモード |
 | --- | --- |
-| `imap` / `inoremap` | Insert |
 | `nmap` / `nnoremap` | Normal |
-| `vmap` / `xmap` / `vnoremap` / `xnoremap` | Visual |
-| `omap` / `onoremap` | オペレータ (`d` / `c` / `y`) の後 |
+| `vmap` / `xmap` / `vnoremap` / `xnoremap` | Visual (cURL / Response) |
+| `omap` / `onoremap` | ヤンクオペレータ (`y`) の後 |
 | `cmap` / `cnoremap` | `:` コマンドライン・リクエスト名の入力欄 |
 | `map` / `noremap` | Normal + Visual + オペレータの後 |
-| `map!` / `noremap!` | Insert + コマンドライン |
+| `map!` / `noremap!` | `:` コマンドライン・リクエスト名の入力欄 (`cmap` と同じ) |
+| `imap` / `inoremap` | エラーにせず読み込むが効果なし (テキスト欄は `$EDITOR` で編集) |
 | `unmap` / `nunmap` / `iunmap` / … | 前に書いたマッピングを取り消す |
 
 - 右辺は「代わりに押すキー」なので、`:w<CR>` のような `:` コマンドや `"keymap"` で割り当てたキーも含め、手で打てるものは何でも書けます
@@ -294,10 +287,10 @@ Params / Headers / Body の中身は、外部エディタで編集して閉じ�
 | Headers | `:` がない、ヘッダ名に空白や記号がある、値に制御文字がある | `Content-Type` が複数ある、`Content-Length` / `Host` を手で書いている、値に日本語など ASCII 以外の文字がある |
 | Body | `Content-Type` が JSON (`application/json` や `+json`) なのに JSON として読めない | `Content-Type` がなく、`{` / `[` で始まる (JSON として壊れていればその位置も)、form (`application/x-www-form-urlencoded`) のキーが空・空白がエンコードされていない、GET / HEAD に Body がある |
 
-- **エディタを閉じた後**: 最初の問題の行と内容をステータス行に出し、カーソルをその位置に置きます。
-  そのまま `Ctrl+G` / `:edit` で開き直すと、その行から開きます
+- **エディタを閉じた後**: 最初の問題の行と内容をステータス行に出し、その行が見える位置までスクロールします。
+  そのまま `i` / `Ctrl+G` / `:edit` で開き直すと、その行から開きます
   (vi / vim / nvim / nano / emacs / micro / kak / VS Code (`code`) / Cursor / Sublime Text (`subl`) / Helix (`hx`) / Zed などに対応)
-- **送信前**: エラーがあると送信せず、問題のある欄のタブを開いてカーソルをその位置に置きます。
+- **送信前**: エラーがあると送信せず、問題のある欄のタブを開いて該当行までスクロールします。
   内容を変えずにもう一度送信すると、エラーを無視してそのまま送ります。
   警告だけなら送信し、レスポンスのステータスの後ろに `⚠` 付きで添えます
 
@@ -319,7 +312,7 @@ src/
 ├── vimrc.rs       # vimrc ファイル (Vim 形式のキーマッピング) の読み込みと雛形の生成
 ├── i18n.rs        # 表示言語 (英語 / 日本語) の切り替え
 ├── ui.rs          # Ratatui による描画
-├── editor.rs      # 単一行 / 複数行テキストエディタ (単語移動・範囲削除・undo)
+├── editor.rs      # 単一行入力・読み取り専用ビュー向けのテキストバッファ (単語移動・折り返し)
 ├── clipboard.rs   # クリップボードへのコピー (コピーコマンド / OSC 52)
 ├── curl.rs        # curl コマンド生成 (bash / zsh / sh 向け)
 ├── model.rs       # Request / Response / ヘッダ・パラメータのパース、curl 生成

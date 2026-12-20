@@ -64,11 +64,9 @@ impl Focus {
     }
 }
 
-/// Vim のオペレータ。
+/// Vim のオペレータ (読み取り専用ビューのヤンクのみ)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operator {
-    Delete,
-    Change,
     Yank,
 }
 
@@ -186,8 +184,6 @@ pub enum PreviewState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Normal,
-    /// フォーカス中のテキスト欄を編集中 (Vim の Insert モード)
-    Editing,
     /// 文字を選択中 (Vim の Visual モード)。`y` でクリップボードにコピーする
     Visual,
     /// `:` コマンドライン入力中
@@ -284,11 +280,10 @@ pub enum ResponseState {
     Failed(String),
 }
 
-/// テキスト欄の表示領域とスクロール量 (クリック位置をカーソル位置に変換するのに使う)。
+/// 読み取り専用ビューの表示領域とスクロール量 (クリック位置をカーソル位置に変換するのに使う)。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EditorRegion {
     pub area: Rect,
-    pub scroll_x: u16,
     pub scroll_y: u16,
     /// 折り返して表示しているか (読み取り専用ビュー)。`scroll_y` は折り返し後の行数
     pub wrap: bool,
@@ -303,9 +298,9 @@ pub struct Regions {
     pub collection_offset: usize,
     /// Method と URL を合わせた領域
     pub url: Rect,
-    pub url_editor: Option<EditorRegion>,
     pub request: Rect,
     pub request_tabs: Vec<Rect>,
+    /// cURL タブの本文部分 (読み取り専用ビュー)
     pub request_editor: Option<EditorRegion>,
     pub response: Rect,
     pub response_tabs: Vec<Rect>,
@@ -329,6 +324,10 @@ pub struct App {
     last_synced_params: String,
     pub headers: TextEditor,
     pub body: TextEditor,
+    /// Request ペインのテキスト欄 (Params / Headers / Body) の縦スクロール位置
+    pub field_scroll: u16,
+    /// 直近の描画での Request テキスト欄の表示高さ (Ctrl+D などのページ送りに使う)
+    pub field_height: Cell<u16>,
     pub rename: TextEditor,
     /// cURL タブの表示内容 (読み取り専用)。キー入力のたびにリクエストから作り直す
     pub curl_view: TextEditor,
@@ -366,8 +365,6 @@ pub struct App {
     keys: Vec<KeyStroke>,
     /// モーション待ちのオペレータと、それを呼び出したキーの表示
     operator: Option<(Operator, String)>,
-    /// `r` の後の置換文字待ち (呼び出したキーの表示)
-    replace: Option<String>,
     pub command: TextEditor,
     /// テキスト欄でヤンクした内容
     pub register: Register,
@@ -423,6 +420,8 @@ impl App {
             last_synced_params: String::new(),
             headers: TextEditor::multi_line(""),
             body: TextEditor::multi_line(""),
+            field_scroll: 0,
+            field_height: Cell::new(0),
             rename: TextEditor::single_line(""),
             curl_view: TextEditor::multi_line(""),
             curl_text: String::new(),
@@ -452,7 +451,6 @@ impl App {
             keymap: Keymap::default(),
             keys: Vec::new(),
             operator: None,
-            replace: None,
             command: TextEditor::single_line(""),
             register: Register::default(),
             request_register: None,
@@ -493,7 +491,7 @@ impl App {
             let (_, query, _) = model::split_url_query(&url_now);
             if let Some(new_params) = model::merge_query_into_params_text(&params_now, query) {
                 self.params.set_text(&new_params);
-                self.params.clamp_normal();
+                self.params.set_cursor(0, 0);
             }
         } else if params_changed && !url_changed {
             let before_enabled: Vec<_> = model::parse_params(&self.last_synced_params)
@@ -506,7 +504,7 @@ impl App {
                 let new_url = model::compose_url(&url_now, &parsed);
                 if new_url != url_now {
                     self.url.set_text(&new_url);
-                    self.url.clamp_normal();
+                    self.url.set_cursor(0, 0);
                 }
             }
         }
@@ -539,8 +537,9 @@ impl App {
             &mut self.headers,
             &mut self.body,
         ] {
-            ed.clamp_normal();
+            ed.set_cursor(0, 0);
         }
+        self.field_scroll = 0;
         self.last_synced_url = self.url.text();
         self.last_synced_params = self.params.text();
     }
@@ -559,17 +558,29 @@ impl App {
         self.response_scroll = 0;
     }
 
-    /// 編集対象のエディタ (編集不可なら None)。
-    pub fn active_editor(&mut self) -> Option<&mut TextEditor> {
-        match self.focus {
-            Focus::Url => Some(&mut self.url),
-            Focus::Request => match self.request_tab {
-                RequestTab::Params => Some(&mut self.params),
-                RequestTab::Headers => Some(&mut self.headers),
-                RequestTab::Body => Some(&mut self.body),
-                RequestTab::Curl => None,
-            },
-            _ => None,
+    /// Request ペインで表示中のテキスト欄 (cURL タブでは None)。
+    fn request_field(&self) -> Option<&TextEditor> {
+        match self.request_tab {
+            RequestTab::Params => Some(&self.params),
+            RequestTab::Headers => Some(&self.headers),
+            RequestTab::Body => Some(&self.body),
+            RequestTab::Curl => None,
+        }
+    }
+
+    fn request_field_mut(&mut self) -> Option<&mut TextEditor> {
+        match self.request_tab {
+            RequestTab::Params => Some(&mut self.params),
+            RequestTab::Headers => Some(&mut self.headers),
+            RequestTab::Body => Some(&mut self.body),
+            RequestTab::Curl => None,
+        }
+    }
+
+    fn set_request_tab(&mut self, tab: RequestTab) {
+        if self.request_tab != tab {
+            self.request_tab = tab;
+            self.field_scroll = 0;
         }
     }
 
@@ -616,28 +627,13 @@ impl App {
         self.response_view_id().map(|id| self.view(id))
     }
 
-    /// カーソルを置けるテキスト (編集できる欄と読み取り専用ビュー)。
+    /// カーソルを置けるテキスト (読み取り専用ビューのみ)。
     fn active_text(&mut self) -> Option<&mut TextEditor> {
-        match self.focused_view() {
-            Some(id) => Some(self.view_mut(id).0),
-            None => self.active_editor(),
-        }
+        self.focused_view().map(|id| self.view_mut(id).0)
     }
 
     fn active_text_ref(&self) -> Option<&TextEditor> {
-        if let Some(id) = self.focused_view() {
-            return Some(self.view(id));
-        }
-        match self.focus {
-            Focus::Url => Some(&self.url),
-            Focus::Request => match self.request_tab {
-                RequestTab::Params => Some(&self.params),
-                RequestTab::Headers => Some(&self.headers),
-                RequestTab::Body => Some(&self.body),
-                RequestTab::Curl => None,
-            },
-            _ => None,
-        }
+        self.focused_view().map(|id| self.view(id))
     }
 
     /// Visual モードで選択中の範囲。
@@ -836,17 +832,10 @@ impl App {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.handle_key(key),
             Event::Paste(text) => {
                 match self.mode {
-                    Mode::Editing => {
-                        if let Some(ed) = self.active_editor() {
-                            ed.insert_str(&text);
-                        }
-                    }
                     Mode::Rename => self.rename.insert_str(&text),
                     Mode::Command => self.command.insert_str(&text),
                     _ => {}
                 }
-                self.sync_url_params();
-                self.sync_curl_view();
                 Action::None
             }
             Event::Mouse(mouse) => {
@@ -867,7 +856,7 @@ impl App {
         self.sync_curl_view();
     }
 
-    /// 左クリック: ペイン / リクエスト / タブを選び、テキスト欄ならカーソルを置く。
+    /// 左クリック: ペイン / リクエスト / タブを選び、読み取り専用ビューならカーソルを置く。
     fn click(&mut self, x: u16, y: u16) {
         match self.mode {
             Mode::Help => {
@@ -877,14 +866,14 @@ impl App {
             Mode::Rename | Mode::Command => return,
             // クリックで選択を解除する
             Mode::Visual => self.mode = Mode::Normal,
-            Mode::Normal | Mode::Editing => {}
+            Mode::Normal => {}
         }
         let regions = self.regions.borrow().clone();
         let pos = Position::new(x, y);
         let (target, editor) = if regions.collection.contains(pos) {
             (Focus::Collection, None)
         } else if regions.url.contains(pos) {
-            (Focus::Url, regions.url_editor)
+            (Focus::Url, None)
         } else if regions.request.contains(pos) {
             (Focus::Request, regions.request_editor)
         } else if regions.response.contains(pos) {
@@ -894,10 +883,6 @@ impl App {
         };
         let editor = editor.filter(|e| e.area.contains(pos));
         self.clear_pending();
-        // 編集中の欄の中をクリックしたときだけ Insert モードのままにする
-        if self.mode == Mode::Editing && !(target == self.focus && editor.is_some()) {
-            self.leave_insert();
-        }
         self.set_focus(target);
 
         match target {
@@ -909,7 +894,7 @@ impl App {
             }
             Focus::Request => {
                 if let Some(i) = regions.request_tabs.iter().position(|r| r.contains(pos)) {
-                    self.request_tab = RequestTab::ALL[i];
+                    self.set_request_tab(RequestTab::ALL[i]);
                 }
             }
             Focus::Response => {
@@ -922,29 +907,21 @@ impl App {
             Focus::Url => {}
         }
 
-        if let Some(region) = editor {
-            let insert = self.mode == Mode::Editing;
-            if let Some(ed) = self.active_text() {
-                let dx = (x - region.area.x) as usize;
-                let dy = (y - region.area.y) as usize;
-                let (row, col) = if region.wrap {
-                    let width = region.area.width as usize;
-                    ed.pos_at_visual(dy + region.scroll_y as usize, dx, width)
-                } else {
-                    let row = (dy + region.scroll_y as usize).min(ed.line_count() - 1);
-                    (row, ed.col_at_display(row, dx + region.scroll_x as usize))
-                };
-                ed.set_cursor(row, col);
-                if !insert {
-                    ed.clamp_normal();
-                }
-            }
+        if let Some(region) = editor
+            && let Some(ed) = self.active_text()
+        {
+            let dx = (x - region.area.x) as usize;
+            let dy = (y - region.area.y) as usize;
+            let width = region.area.width as usize;
+            let (row, col) = ed.pos_at_visual(dy + region.scroll_y as usize, dx, width);
+            ed.set_cursor(row, col);
+            ed.clamp_normal();
         }
     }
 
-    /// ホイール: Response / cURL タブの上ならフォーカスに関係なくスクロールする。
+    /// ホイール: Response / Request の上ならフォーカスに関係なくスクロールする。
     fn wheel(&mut self, x: u16, y: u16, delta: i32) {
-        if !matches!(self.mode, Mode::Normal | Mode::Editing | Mode::Visual) {
+        if !matches!(self.mode, Mode::Normal | Mode::Visual) {
             return;
         }
         let pos = Position::new(x, y);
@@ -957,8 +934,12 @@ impl App {
         };
         if on_response {
             self.scroll_response_by(delta);
-        } else if on_request && self.request_tab == RequestTab::Curl {
-            self.scroll_view(ViewId::Curl, delta);
+        } else if on_request {
+            if self.request_tab == RequestTab::Curl {
+                self.scroll_view(ViewId::Curl, delta);
+            } else {
+                self.scroll_field_by(delta);
+            }
         }
     }
 
@@ -975,11 +956,6 @@ impl App {
             Mode::Help => set.with(Ctx::Help),
             Mode::Rename => set.with(Ctx::Rename).with(Ctx::TextInput),
             Mode::Command => set.with(Ctx::Command).with(Ctx::TextInput),
-            Mode::Editing => set
-                .with(Ctx::Insert)
-                .with(Ctx::TextInput)
-                .with(pane)
-                .with(Ctx::Editor),
             Mode::Visual => {
                 let set = set.with(Ctx::Visual).with(pane);
                 if self.focused_view().is_some() {
@@ -1048,11 +1024,36 @@ impl App {
         };
         let ed = self.field_mut(field);
         let text = ed.text();
-        let line = ed.cursor().0 + 1;
+        let row = ed.cursor().0;
+        let line = if row > 0 {
+            row + 1
+        } else if field != TextField::Url {
+            self.field_scroll as usize + 1
+        } else {
+            1
+        };
         Action::EditText { field, text, line }
     }
 
-    /// 外部エディタで編集した内容を書き戻す。`u` で編集前に戻せる。
+    /// フォーカス中のテキスト欄の全文をクリップボードにコピーする。
+    fn copy_field(&mut self) -> Action {
+        let Some(field) = self.focused_field() else {
+            return Action::None;
+        };
+        let text = self.field_mut(field).text();
+        if text.is_empty() {
+            self.status = tf!("{f} is empty", "{f} は空です", f = field.name());
+            return Action::None;
+        }
+        self.status = tf!(
+            "Copied {f} to the clipboard",
+            "{f} をコピーしました",
+            f = field.name()
+        );
+        Action::Copy(text)
+    }
+
+    /// 外部エディタで編集した内容を書き戻す。
     pub fn apply_external_edit(&mut self, field: TextField, text: &str) {
         // エディタは末尾に改行を足すことが多いので 1 つだけ取り除く
         let text = text
@@ -1065,32 +1066,32 @@ impl App {
             self.report_edit_problems(field);
             return;
         }
-        let (row, col) = ed.cursor();
-        ed.checkpoint();
-        ed.replace_all(text);
-        ed.set_cursor(row, col);
-        ed.clamp_normal();
+        ed.set_text(text);
+        ed.set_cursor(0, 0);
         self.commit();
         self.sync_curl_view();
+        self.field_scroll = self.field_scroll.min(self.max_field_scroll());
         self.status = tf!(
-            "{f}: applied the edit (u to undo)",
-            "{f}: 編集内容を反映しました (u で元に戻す)",
+            "{f}: applied the edit",
+            "{f}: 編集内容を反映しました",
             f = field.name()
         );
         self.report_edit_problems(field);
     }
 
-    /// 外部エディタで編集した欄を検査し、問題があれば最初の位置にカーソルを置いて知らせる。
-    /// カーソルがその行にあるので、もう一度 `:edit` すれば該当行から開ける。
+    /// 外部エディタで編集した欄を検査し、問題があれば最初の位置に内部カーソルを置き、
+    /// その行が見えるようにスクロールする。次の `:edit` で該当行から開ける。
     fn report_edit_problems(&mut self, field: TextField) {
         let diags = self.diagnostics(field);
         let Some(first) = diags.first() else {
             return;
         };
         let msg = describe_problem(field, first, diags.len() - 1);
+        let line = first.line;
         let ed = self.field_mut(field);
-        ed.set_cursor(first.line, first.col);
+        ed.set_cursor(line, first.col);
         ed.clamp_normal();
+        self.scroll_field_to_show(field, line);
         self.status = if first.severity == Severity::Error {
             tf!("{msg} — :edit to fix it", "{msg} — :edit で直せます")
         } else {
@@ -1136,10 +1137,10 @@ impl App {
         all
     }
 
-    /// 問題のある欄のタブを開き、その位置にカーソルを置く。
+    /// 問題のある欄のタブを開き、その位置に内部カーソルを置いて見えるようにスクロールする。
     fn jump_to_problem(&mut self, field: TextField, d: &Diagnostic) {
         self.back_to_normal();
-        self.request_tab = match field {
+        let tab = match field {
             TextField::Url => {
                 self.set_focus(Focus::Url);
                 return;
@@ -1148,10 +1149,12 @@ impl App {
             TextField::Headers => RequestTab::Headers,
             TextField::Body => RequestTab::Body,
         };
+        self.set_request_tab(tab);
         self.set_focus(Focus::Request);
         let ed = self.field_mut(field);
         ed.set_cursor(d.line, d.col);
         ed.clamp_normal();
+        self.scroll_field_to_show(field, d.line);
     }
 
     /// フォーカス中のペインが編集できるテキスト欄か。
@@ -1202,14 +1205,9 @@ impl App {
 
     /// いまのモードに対応する Vim の map モード。マッピングを使わないときは None。
     fn map_mode(&self) -> Option<MapMode> {
-        if self.replace.is_some() {
-            // r の後の文字はマッピングしない (Vim と同じ)
-            return None;
-        }
         match self.mode {
             Mode::Normal if self.operator.is_some() => Some(MapMode::OperatorPending),
             Mode::Normal => Some(MapMode::Normal),
-            Mode::Editing => Some(MapMode::Insert),
             Mode::Visual => Some(MapMode::Visual),
             Mode::Command | Mode::Rename => Some(MapMode::CmdLine),
             Mode::Help => None,
@@ -1292,7 +1290,6 @@ impl App {
     fn clear_pending(&mut self) {
         self.keys.clear();
         self.operator = None;
-        self.replace = None;
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
@@ -1305,17 +1302,6 @@ impl App {
 
     fn process_key(&mut self, key: KeyEvent) -> Action {
         let stroke = KeyStroke::from_event(&key);
-        // r の後の置換文字
-        if self.replace.take().is_some() {
-            if let KeyCode::Char(c) = stroke.code
-                && !stroke.mods.contains(KeyModifiers::CONTROL)
-            {
-                self.replace_char(c);
-                return Action::None;
-            }
-            // 文字以外は置換の取り消し。どこでも有効なキーだけは実行する
-            return self.run_global(stroke);
-        }
         self.keys.push(stroke);
         match self.keymap.lookup(self.contexts(), &self.keys) {
             Lookup::Pending => Action::None,
@@ -1347,7 +1333,7 @@ impl App {
             return Action::None;
         };
         match self.mode {
-            Mode::Editing | Mode::Rename | Mode::Command => {
+            Mode::Rename | Mode::Command => {
                 if head.is_empty() {
                     if let KeyCode::Char(c) = key.code
                         && !key.modifiers.contains(KeyModifiers::CONTROL)
@@ -1415,6 +1401,41 @@ impl App {
                 return Action::EditVimrc;
             }
             C::EditorOpenExternal => return self.open_external(),
+            C::EditorCopyField => return self.copy_field(),
+            C::EditorScrollDown if self.focus == Focus::Request => self.scroll_field_by(1),
+            C::EditorScrollUp if self.focus == Focus::Request => self.scroll_field_by(-1),
+            C::EditorHalfPageDown if self.focus == Focus::Request => {
+                self.scroll_field_by(self.field_page_size(true) as i32);
+            }
+            C::EditorHalfPageUp if self.focus == Focus::Request => {
+                self.scroll_field_by(-(self.field_page_size(true) as i32));
+            }
+            C::EditorPageDown if self.focus == Focus::Request => {
+                self.scroll_field_by(self.field_page_size(false) as i32);
+            }
+            C::EditorPageUp if self.focus == Focus::Request => {
+                self.scroll_field_by(-(self.field_page_size(false) as i32));
+            }
+            C::EditorScrollToTop if self.focus == Focus::Request => {
+                self.field_scroll = 0;
+                if let Some(ed) = self.request_field_mut() {
+                    ed.set_cursor(0, 0);
+                }
+            }
+            C::EditorScrollToBottom if self.focus == Focus::Request => {
+                self.field_scroll = self.max_field_scroll();
+                if let Some(ed) = self.request_field_mut() {
+                    ed.set_cursor(0, 0);
+                }
+            }
+            C::EditorScrollDown
+            | C::EditorScrollUp
+            | C::EditorHalfPageDown
+            | C::EditorHalfPageUp
+            | C::EditorPageDown
+            | C::EditorPageUp
+            | C::EditorScrollToTop
+            | C::EditorScrollToBottom => {}
             C::AppShowHelp => {
                 self.back_to_normal();
                 self.mode = Mode::Help;
@@ -1534,7 +1555,7 @@ impl App {
             C::ResponseScrollToTop | C::ResponseScrollToBottom
                 if self.response_view_id().is_some() =>
             {
-                if self.focus == Focus::Response && self.mode != Mode::Editing {
+                if self.focus == Focus::Response {
                     self.move_cursor(if command == C::ResponseScrollToTop {
                         Motion::Top
                     } else {
@@ -1568,34 +1589,16 @@ impl App {
             | C::VimMoveToLineEnd
             | C::VimMoveToTop
             | C::VimMoveToBottom
-            | C::VimInsert
-            | C::VimAppend
-            | C::VimInsertAtLineStart
-            | C::VimAppendAtLineEnd
-            | C::VimOpenLineBelow
-            | C::VimOpenLineAbove
-            | C::VimDeleteChar
-            | C::VimDeleteCharBefore
-            | C::VimDeleteToLineEnd
-            | C::VimChangeToLineEnd
-            | C::VimSubstituteChar
-            | C::VimSubstituteLine
             | C::VimYankLine
-            | C::VimPasteAfter
-            | C::VimPasteBefore
-            | C::VimUndo
-            | C::VimReplaceChar
-            | C::VimDelete
-            | C::VimChange
             | C::VimYank
             | C::VimVisual
             | C::VimVisualLine
             | C::VimVisualSwapEnds => self.run_vim(command, keys),
-            C::VimNormalMode => match self.mode {
-                Mode::Editing => self.leave_insert(),
-                Mode::Visual => self.mode = Mode::Normal,
-                _ => {}
-            },
+            C::VimNormalMode => {
+                if self.mode == Mode::Visual {
+                    self.mode = Mode::Normal;
+                }
+            }
 
             C::EditorBackspace
             | C::EditorDelete
@@ -1607,9 +1610,7 @@ impl App {
             | C::EditorMoveToLineStart
             | C::EditorMoveToLineEnd
             | C::EditorKillToLineEnd
-            | C::EditorClear
-            | C::EditorNewline
-            | C::EditorInsertTab => self.run_input(command),
+            | C::EditorClear => self.run_input(command),
 
             C::CommandCancel => {
                 if self.mode == Mode::Command {
@@ -1699,10 +1700,9 @@ impl App {
         Action::Save(self.collection.clone())
     }
 
-    /// 文字入力中のエディタ (Insert ならテキスト欄、Command / Rename ならその入力欄)。
+    /// 文字入力中のエディタ (Command / Rename の 1 行入力欄のみ)。
     fn input_editor(&mut self) -> Option<&mut TextEditor> {
         match self.mode {
-            Mode::Editing => self.active_editor(),
             Mode::Rename => Some(&mut self.rename),
             Mode::Command => Some(&mut self.command),
             Mode::Normal | Mode::Visual | Mode::Help => None,
@@ -1716,7 +1716,7 @@ impl App {
         }
     }
 
-    /// 文字入力中の編集操作 (Insert モード / コマンドライン / 名前変更)。
+    /// 文字入力中の編集操作 (コマンドライン / 名前変更)。
     fn run_input(&mut self, command: Command) {
         use Command as C;
         // 空のコマンドラインでの Backspace はキャンセル
@@ -1739,39 +1739,13 @@ impl App {
             C::EditorMoveToLineEnd => ed.move_end(),
             C::EditorKillToLineEnd => ed.kill_to_end(),
             C::EditorClear => ed.clear(),
-            C::EditorNewline => ed.insert_newline(),
-            C::EditorInsertTab => ed.insert_tab(),
             _ => {}
         }
     }
 
-    /// Insert → Normal。Vim と同じくカーソルを 1 つ左に戻す。
-    fn leave_insert(&mut self) {
-        self.mode = Mode::Normal;
-        if let Some(ed) = self.active_editor() {
-            ed.move_left_in_line();
-            ed.clamp_normal();
-        }
-        self.commit();
-    }
-
     /// どのモードからでも Normal に戻す。
     fn back_to_normal(&mut self) {
-        if self.mode == Mode::Editing {
-            self.leave_insert();
-        } else {
-            self.mode = Mode::Normal;
-        }
-    }
-
-    /// Insert モードに入る。`checkpoint` が true なら undo 地点を作る。
-    fn enter_insert(&mut self, checkpoint: bool) {
-        if let Some(ed) = self.active_editor() {
-            if checkpoint {
-                ed.checkpoint();
-            }
-            self.mode = Mode::Editing;
-        }
+        self.mode = Mode::Normal;
     }
 
     fn toggle_zoom(&mut self) {
@@ -1794,12 +1768,10 @@ impl App {
         }
     }
 
-    /// キー操作でのペイン移動。Insert 中なら Normal に戻してから移動する。
+    /// キー操作でのペイン移動 (Normal モード時のみ)。
     fn focus_pane(&mut self, focus: Focus) {
-        match self.mode {
-            Mode::Editing => self.leave_insert(),
-            Mode::Normal => {}
-            Mode::Visual | Mode::Command | Mode::Rename | Mode::Help => return,
+        if self.mode != Mode::Normal {
+            return;
         }
         self.set_focus(focus);
     }
@@ -1843,6 +1815,54 @@ impl App {
         }
     }
 
+    /// Request テキスト欄の 1 ページ (half なら半ページ) 分の行数。
+    fn field_page_size(&self, half: bool) -> u16 {
+        let h = self.field_height.get().max(2);
+        if half { h / 2 } else { h }
+    }
+
+    /// Request テキスト欄 (Params / Headers / Body) の最大スクロール量。
+    fn max_field_scroll(&self) -> u16 {
+        let Some(ed) = self.request_field() else {
+            return 0;
+        };
+        let height = self.field_height.get().max(1) as usize;
+        ed.line_count()
+            .saturating_sub(height)
+            .min(u16::MAX as usize) as u16
+    }
+
+    fn scroll_field_by(&mut self, delta: i32) {
+        let next = (self.field_scroll as i32 + delta).clamp(0, self.max_field_scroll() as i32);
+        self.field_scroll = next as u16;
+        if let Some(ed) = self.request_field_mut() {
+            ed.set_cursor(0, 0);
+        }
+    }
+
+    /// `field` の `line` (0 始まり) が見えるように `field_scroll` を合わせる。
+    fn scroll_field_to_show(&mut self, field: TextField, line: usize) {
+        let shown = matches!(
+            (field, self.request_tab),
+            (TextField::Params, RequestTab::Params)
+                | (TextField::Headers, RequestTab::Headers)
+                | (TextField::Body, RequestTab::Body)
+        );
+        if !shown {
+            return;
+        }
+        let height = self.field_height.get().max(1) as usize;
+        let top = self.field_scroll as usize;
+        let top = if line < top {
+            line
+        } else if line >= top + height {
+            line + 1 - height
+        } else {
+            top
+        };
+        self.field_scroll = top.min(self.max_field_scroll() as usize) as u16;
+    }
+
     /// 1 ページ (half なら半ページ) 分の行数。
     fn page_size(&self, half: bool) -> u16 {
         let h = self.response_height.get().max(2);
@@ -1851,7 +1871,7 @@ impl App {
 
     fn cycle_tab(&mut self, delta: isize) {
         match self.focus {
-            Focus::Request => self.request_tab = self.request_tab.cycle(delta),
+            Focus::Request => self.set_request_tab(self.request_tab.cycle(delta)),
             Focus::Response => {
                 let tabs = self.response_tabs();
                 let len = tabs.len() as isize;
@@ -1870,7 +1890,7 @@ impl App {
         match self.focus {
             Focus::Request => {
                 if let Some(tab) = RequestTab::ALL.get(index) {
-                    self.request_tab = *tab;
+                    self.set_request_tab(*tab);
                 }
             }
             Focus::Response => {
@@ -1964,11 +1984,10 @@ impl App {
         self.follow_cursor();
     }
 
-    /// オペレータの対象。ヤンクは読み取り専用ビューでもできる。
+    /// オペレータの対象 (読み取り専用ビューのヤンクのみ)。
     fn operand(&mut self, op: Operator) -> Option<&mut TextEditor> {
         match op {
             Operator::Yank => self.active_text(),
-            Operator::Delete | Operator::Change => self.active_editor(),
         }
     }
 
@@ -2004,14 +2023,14 @@ impl App {
         }
     }
 
-    /// テキスト欄 (URL / Params / Headers / Body) と読み取り専用ビューでの Normal モード操作。
+    /// 読み取り専用ビュー (cURL / Response) での Normal / Visual モード操作。
     fn run_vim(&mut self, command: Command, keys: &[KeyStroke]) {
         use Command as C;
         if self.mode == Mode::Visual {
             self.run_visual(command);
             return;
         }
-        if self.mode != Mode::Normal {
+        if self.mode != Mode::Normal || self.focused_view().is_none() {
             return;
         }
         if let Some(motion) = motion_of(command) {
@@ -2020,165 +2039,14 @@ impl App {
         }
         let shown: String = keys.iter().map(|k| k.short()).collect();
         match command {
-            C::VimVisual | C::VimVisualLine => {
-                self.enter_visual(command == C::VimVisualLine);
-                return;
-            }
-            C::VimYankLine => {
-                self.operate_lines(Operator::Yank, None);
-                return;
-            }
+            C::VimVisual | C::VimVisualLine => self.enter_visual(command == C::VimVisualLine),
+            C::VimYankLine => self.operate_lines(Operator::Yank, None),
+            C::VimYank => self.operator = Some((Operator::Yank, shown)),
             _ => {}
         }
-        // 読み取り専用ビュー (cURL / Response) ではヤンクだけ。文字列を変えるコマンドは無視する
-        if self.focused_view().is_some() {
-            if command == C::VimYank {
-                self.operator = Some((Operator::Yank, shown));
-            }
-            return;
-        }
-        let reg = self.register.clone();
-        let Some(ed) = self.active_editor() else {
-            return;
-        };
-        match command {
-            C::VimInsert => {}
-            C::VimAppend => {
-                if ed.line_len(ed.cursor().0) > 0 {
-                    ed.move_right();
-                }
-            }
-            C::VimInsertAtLineStart => {
-                let row = ed.cursor().0;
-                let col = ed.first_non_blank_col(row);
-                ed.set_cursor(row, col);
-            }
-            C::VimAppendAtLineEnd => ed.move_end(),
-            C::VimOpenLineBelow | C::VimOpenLineAbove => {
-                ed.checkpoint();
-                if ed.is_multiline() {
-                    let row = ed.cursor().0;
-                    ed.insert_lines(row, command == C::VimOpenLineAbove, "");
-                } else {
-                    ed.move_end();
-                }
-                self.enter_insert(false);
-                return;
-            }
-            C::VimDeleteChar => {
-                let (row, col) = ed.cursor();
-                if col < ed.line_len(row) {
-                    ed.checkpoint();
-                    let text = ed.delete_range((row, col), (row, col + 1));
-                    ed.clamp_normal();
-                    self.register = Register {
-                        text,
-                        linewise: false,
-                    };
-                    self.commit();
-                }
-                return;
-            }
-            C::VimDeleteCharBefore => {
-                let (row, col) = ed.cursor();
-                if col > 0 {
-                    ed.checkpoint();
-                    let text = ed.delete_range((row, col - 1), (row, col));
-                    self.register = Register {
-                        text,
-                        linewise: false,
-                    };
-                    self.commit();
-                }
-                return;
-            }
-            C::VimDeleteToLineEnd => {
-                self.operate(Operator::Delete, Motion::LineEnd);
-                return;
-            }
-            C::VimChangeToLineEnd => {
-                self.operate(Operator::Change, Motion::LineEnd);
-                return;
-            }
-            C::VimSubstituteChar => {
-                let (row, col) = ed.cursor();
-                ed.checkpoint();
-                if col < ed.line_len(row) {
-                    let text = ed.delete_range((row, col), (row, col + 1));
-                    self.register = Register {
-                        text,
-                        linewise: false,
-                    };
-                }
-                self.enter_insert(false);
-                return;
-            }
-            C::VimSubstituteLine => {
-                ed.checkpoint();
-                let text = ed.clear_line();
-                self.register = Register {
-                    text,
-                    linewise: true,
-                };
-                self.enter_insert(false);
-                return;
-            }
-            C::VimPasteAfter | C::VimPasteBefore => {
-                let before = command == C::VimPasteBefore;
-                if reg.text.is_empty() {
-                    return;
-                }
-                ed.checkpoint();
-                if reg.linewise {
-                    let row = ed.cursor().0;
-                    ed.insert_lines(row, before, &reg.text);
-                } else {
-                    if !before && ed.line_len(ed.cursor().0) > 0 {
-                        ed.move_right();
-                    }
-                    ed.insert_str(&reg.text);
-                    ed.move_left();
-                }
-                ed.clamp_normal();
-                self.commit();
-                return;
-            }
-            C::VimUndo => {
-                if !ed.undo() {
-                    self.status = t!("Nothing more to undo", "これ以上元に戻せません").to_string();
-                }
-                self.commit();
-                return;
-            }
-            C::VimReplaceChar => {
-                self.replace = Some(shown);
-                return;
-            }
-            C::VimDelete | C::VimChange | C::VimYank => {
-                self.operator = operator_of(command).map(|op| (op, shown));
-                return;
-            }
-            _ => return,
-        }
-        // ここに来るのは Insert モードに入るコマンド (i / a / I / A)
-        self.enter_insert(true);
     }
 
-    /// `r` の後に押された文字で、カーソル位置の 1 文字を置き換える。
-    fn replace_char(&mut self, c: char) {
-        if let Some(ed) = self.active_editor() {
-            let (row, col) = ed.cursor();
-            if col < ed.line_len(row) {
-                ed.checkpoint();
-                ed.delete_range((row, col), (row, col + 1));
-                ed.insert_char(c);
-                ed.set_cursor(row, col);
-                self.commit();
-            }
-        }
-    }
-
-    /// 行単位の操作 (dd / cc / yy、または j / k / gg / G と組み合わせたとき)。
+    /// 行単位のヤンク (yy、または j / k / gg / G と組み合わせたとき)。
     /// `to` が None なら現在行のみ。
     fn operate_lines(&mut self, op: Operator, to: Option<usize>) {
         let Some(ed) = self.operand(op) else {
@@ -2187,43 +2055,18 @@ impl App {
         let row = ed.cursor().0;
         let to = to.unwrap_or(row);
         let (first, last) = (row.min(to), row.max(to));
-        let register = match op {
-            Operator::Yank => {
-                let text = ed.lines_text(first, last);
-                ed.set_cursor(first, ed.cursor().1);
-                ed.clamp_normal();
-                text
-            }
-            Operator::Delete => {
-                ed.checkpoint();
-                ed.delete_lines(first, last)
-            }
-            Operator::Change => {
-                ed.checkpoint();
-                let text = ed.lines_text(first, last);
-                if last > first {
-                    ed.delete_lines(first + 1, last);
-                }
-                ed.set_cursor(first, 0);
-                ed.clear_line();
-                text
-            }
-        };
+        let text = ed.lines_text(first, last);
+        ed.set_cursor(first, ed.cursor().1);
+        ed.clamp_normal();
         self.register = Register {
-            text: register,
+            text,
             linewise: true,
         };
-        match op {
-            Operator::Change => self.enter_insert(false),
-            Operator::Delete => self.commit(),
-            Operator::Yank => {
-                self.follow_cursor();
-                self.copy_register();
-            }
-        }
+        self.follow_cursor();
+        self.copy_register();
     }
 
-    /// オペレータ + モーション (dw / c$ / ye など)。
+    /// オペレータ + モーション (yw / y$ / ye など)。
     fn operate(&mut self, op: Operator, motion: Motion) {
         let Some(ed) = self.operand(op) else {
             return;
@@ -2234,23 +2077,8 @@ impl App {
             return;
         }
         let cur = ed.cursor();
-        // cw は ce と同じ (Vim の仕様)
-        let motion = if op == Operator::Change
-            && motion == Motion::WordForward
-            && ed.line_len(cur.0) > cur.1
-            && !ed.lines()[cur.0]
-                .chars()
-                .nth(cur.1)
-                .unwrap()
-                .is_whitespace()
-        {
-            Motion::WordEnd
-        } else {
-            motion
-        };
         let mut target = motion_target(ed, motion);
         if motion == Motion::WordForward && target.0 > cur.0 {
-            // dw は行をまたがない
             target = (cur.0, ed.line_len(cur.0));
         }
         if motion.inclusive() && target >= cur {
@@ -2261,49 +2089,24 @@ impl App {
         } else {
             (cur, target)
         };
-        if start == end && op != Operator::Change {
+        if start == end {
             return;
         }
-        let text = match op {
-            Operator::Yank => {
-                let t = ed.text_range(start, end);
-                ed.set_cursor(start.0, start.1);
-                t
-            }
-            Operator::Delete | Operator::Change => {
-                ed.checkpoint();
-                ed.delete_range(start, end)
-            }
-        };
+        let text = ed.text_range(start, end);
+        ed.set_cursor(start.0, start.1);
+        ed.clamp_normal();
         self.register = Register {
             text,
             linewise: false,
         };
-        match op {
-            Operator::Change => self.enter_insert(false),
-            Operator::Delete => {
-                if let Some(ed) = self.active_editor() {
-                    ed.clamp_normal();
-                }
-                self.commit();
-            }
-            Operator::Yank => {
-                if let Some(ed) = self.active_text() {
-                    ed.clamp_normal();
-                }
-                self.follow_cursor();
-                self.copy_register();
-            }
-        }
+        self.follow_cursor();
+        self.copy_register();
     }
 
     /// ステータス行に表示する入力途中のキー。
     pub fn pending_keys(&self) -> String {
         let mut shown = String::new();
         if let Some((_, keys)) = &self.operator {
-            shown.push_str(keys);
-        }
-        if let Some(keys) = &self.replace {
             shown.push_str(keys);
         }
         for key in &self.keys {
@@ -2398,8 +2201,6 @@ fn motion_of(command: Command) -> Option<Motion> {
 
 fn operator_of(command: Command) -> Option<Operator> {
     match command {
-        Command::VimDelete => Some(Operator::Delete),
-        Command::VimChange => Some(Operator::Change),
         Command::VimYank => Some(Operator::Yank),
         _ => None,
     }
@@ -2464,11 +2265,11 @@ mod tests {
         // 素の Esc では解除されない
         app.handle_key(key(KeyCode::Esc));
         assert!(app.zoomed);
-        // Insert 中でもモードを変えずに切り替わる
-        app.handle_key(key(KeyCode::Char('i')));
+        // Command モード中でもモードを変えずに切り替わる
+        app.handle_key(key(KeyCode::Char(':')));
         app.handle_key(shift_esc);
         assert!(!app.zoomed);
-        assert_eq!(app.mode, Mode::Editing);
+        assert_eq!(app.mode, Mode::Command);
         app.handle_key(key(KeyCode::Esc));
         // Shift+Esc が届かない端末向けの Ctrl+W z
         app.handle_key(ctrl('w'));
@@ -2504,38 +2305,12 @@ mod tests {
     }
 
     #[test]
-    fn insert_tab_indents_multiline_without_changing_pane() {
+    fn q_quits_in_normal_but_types_in_command_and_rename() {
         let mut app = App::new(vec![]);
-        // URL (単一行) の Insert 中に Tab を押してもペイン移動せず、文字も入らない
-        app.handle_key(key(KeyCode::Char('A')));
-        assert_eq!(app.mode, Mode::Editing);
-        app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.focus, Focus::Url);
-        assert_eq!(app.mode, Mode::Editing);
-        assert_eq!(app.url.text(), "https://httpbin.org/get");
-        app.handle_key(key(KeyCode::Esc));
-
-        // Request Body (複数行) の Insert 中に Tab を押すと半角スペース 2 つを挿入する
-        app.handle_key(ctrl('j'));
-        app.request_tab = RequestTab::Body;
-        app.handle_key(key(KeyCode::Char('i')));
-        app.handle_key(key(KeyCode::Tab));
-        type_str(&mut app, "\"a\": 1");
-        app.handle_key(key(KeyCode::Esc));
-        assert_eq!(app.focus, Focus::Request);
-        assert_eq!(app.body.text(), "  \"a\": 1");
-        // Undo で Insert 1 回分まとめて戻る
-        app.handle_key(key(KeyCode::Char('u')));
-        assert_eq!(app.body.text(), "");
-    }
-
-    #[test]
-    fn q_quits_in_normal_but_types_in_editing() {
-        let mut app = App::new(vec![]);
-        app.handle_key(key(KeyCode::Char('A')));
-        assert_eq!(app.mode, Mode::Editing);
+        app.handle_key(key(KeyCode::Char(':')));
+        assert_eq!(app.mode, Mode::Command);
         assert_eq!(app.handle_key(key(KeyCode::Char('q'))), Action::None);
-        assert!(app.url.text().ends_with('q'));
+        assert_eq!(app.command.text(), "q");
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.handle_key(key(KeyCode::Char('q'))), Action::Quit);
         assert_eq!(app.handle_key(ctrl('c')), Action::Quit);
@@ -2544,11 +2319,7 @@ mod tests {
     #[test]
     fn edit_url_and_send_produces_request() {
         let mut app = App::new(vec![]);
-        app.handle_key(key(KeyCode::Enter));
-        app.handle_key(ctrl('u'));
-        type_str(&mut app, "localhost:8080/items");
-        app.handle_key(key(KeyCode::Enter));
-        assert_eq!(app.mode, Mode::Normal);
+        app.apply_external_edit(TextField::Url, "localhost:8080/items\n");
         app.handle_key(key(KeyCode::Char('m')));
 
         let action = app.handle_key(ctrl('r'));
@@ -2579,17 +2350,14 @@ mod tests {
         app.handle_key(ctrl('j')); // Request
         app.handle_key(key(KeyCode::Tab)); // Headers
         assert_eq!(app.request_tab, RequestTab::Headers);
-        app.handle_key(key(KeyCode::Char('i')));
-        type_str(&mut app, "Content-Type: application/json");
-        app.handle_key(key(KeyCode::Enter));
-        type_str(&mut app, "# X-Off: 1");
-        app.handle_key(key(KeyCode::Esc));
+        app.apply_external_edit(
+            TextField::Headers,
+            "Content-Type: application/json\n# X-Off: 1\n",
+        );
 
         app.handle_key(key(KeyCode::Tab)); // Body
         assert_eq!(app.request_tab, RequestTab::Body);
-        app.handle_key(key(KeyCode::Enter));
-        type_str(&mut app, "{\"a\":1}");
-        app.handle_key(key(KeyCode::Esc));
+        app.apply_external_edit(TextField::Body, "{\"a\":1}\n");
 
         let req = app.current_request();
         assert_eq!(
@@ -2609,7 +2377,8 @@ mod tests {
         app.focus = Focus::Request;
         app.handle_key(key(KeyCode::BackTab));
         assert_eq!(app.request_tab, RequestTab::Curl);
-        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(app.handle_key(key(KeyCode::Char('i'))), Action::None);
         assert_eq!(app.mode, Mode::Normal);
     }
 
@@ -2646,9 +2415,7 @@ mod tests {
                 ..Default::default()
             },
         ]);
-        app.handle_key(key(KeyCode::Enter));
-        type_str(&mut app, "/edited");
-        app.handle_key(key(KeyCode::Esc));
+        app.apply_external_edit(TextField::Url, "http://one/edited\n");
 
         app.focus = Focus::Collection;
         app.handle_key(key(KeyCode::Char('j')));
@@ -2842,15 +2609,23 @@ mod tests {
     }
 
     #[test]
-    fn paste_goes_to_active_editor_only_when_editing() {
+    fn paste_goes_to_command_and_rename_only() {
         let mut app = App::new(vec![]);
         app.focus = Focus::Request;
         app.request_tab = RequestTab::Body;
         app.handle_event(Event::Paste("ignored".into()));
         assert!(app.body.is_empty());
-        app.handle_key(key(KeyCode::Enter));
-        app.handle_event(Event::Paste("line1\nline2".into()));
-        assert_eq!(app.body.text(), "line1\nline2");
+
+        app.handle_key(key(KeyCode::Char(':')));
+        app.handle_event(Event::Paste("edit".into()));
+        assert_eq!(app.command.text(), "edit");
+        app.handle_key(key(KeyCode::Esc));
+
+        app.focus = Focus::Collection;
+        app.handle_key(key(KeyCode::Char('r')));
+        app.handle_key(ctrl('u'));
+        app.handle_event(Event::Paste("Pasted Name".into()));
+        assert_eq!(app.rename.text(), "Pasted Name");
     }
 
     #[test]
@@ -2911,84 +2686,6 @@ mod tests {
     }
 
     #[test]
-    fn insert_and_normal_mode_in_url() {
-        let mut app = App::new(vec![Request {
-            url: "http://example.com/users".into(),
-            ..Default::default()
-        }]);
-        // Normal: カーソルは最後の文字
-        assert_eq!(app.url.cursor(), (0, 23));
-        type_str(&mut app, "0");
-        assert_eq!(app.url.cursor(), (0, 0));
-        // w で単語移動、cw で単語を書き換え
-        type_str(&mut app, "w");
-        assert_eq!(app.url.cursor(), (0, 4)); // "://"
-        type_str(&mut app, "w");
-        assert_eq!(app.url.cursor(), (0, 7)); // "example"
-        type_str(&mut app, "cwlocalhost");
-        assert_eq!(app.mode, Mode::Editing);
-        app.handle_key(key(KeyCode::Esc));
-        assert_eq!(app.mode, Mode::Normal);
-        assert_eq!(app.url.text(), "http://localhost.com/users");
-        // Esc で 1 つ左に戻る
-        assert_eq!(app.url.cursor(), (0, 15));
-        // x / u
-        type_str(&mut app, "x");
-        assert_eq!(app.url.text(), "http://localhos.com/users");
-        type_str(&mut app, "u");
-        assert_eq!(app.url.text(), "http://localhost.com/users");
-        // d$ / D
-        type_str(&mut app, "lD");
-        assert_eq!(app.url.text(), "http://localhost");
-        assert_eq!(app.collection[0].url, "http://localhost");
-        // I / A
-        type_str(&mut app, "A:8080");
-        app.handle_key(key(KeyCode::Esc));
-        assert_eq!(app.url.text(), "http://localhost:8080");
-        // r で 1 文字置換
-        type_str(&mut app, "0rH");
-        assert_eq!(app.url.text(), "Http://localhost:8080");
-        // undo は Insert 1 回分をまとめて戻す
-        type_str(&mut app, "uu");
-        assert_eq!(app.url.text(), "http://localhost");
-    }
-
-    #[test]
-    fn line_operations_in_body() {
-        let mut app = App::new(vec![]);
-        app.focus = Focus::Request;
-        app.request_tab = RequestTab::Body;
-        type_str(&mut app, "i{");
-        app.handle_key(key(KeyCode::Esc));
-        type_str(&mut app, "o  \"a\": 1");
-        app.handle_key(key(KeyCode::Esc));
-        type_str(&mut app, "o}");
-        app.handle_key(key(KeyCode::Esc));
-        assert_eq!(app.body.text(), "{\n  \"a\": 1\n}");
-
-        // yy + P で行を複製
-        type_str(&mut app, "kyyP");
-        assert_eq!(app.body.text(), "{\n  \"a\": 1\n  \"a\": 1\n}");
-        assert_eq!(app.body.cursor(), (1, 2));
-        // dd で削除 → p で下に貼り付け
-        type_str(&mut app, "ddp");
-        assert_eq!(app.body.text(), "{\n  \"a\": 1\n  \"a\": 1\n}");
-        // dj で 2 行削除
-        type_str(&mut app, "ggjdj");
-        assert_eq!(app.body.text(), "{\n}");
-        // dgg で先頭まで削除
-        type_str(&mut app, "Gdgg");
-        assert!(app.body.is_empty());
-        type_str(&mut app, "u");
-        assert_eq!(app.body.text(), "{\n}");
-        // cc で行を書き換え
-        type_str(&mut app, "ccX");
-        app.handle_key(key(KeyCode::Esc));
-        assert_eq!(app.body.text(), "{\nX");
-        assert_eq!(app.collection[0].body, "{\nX");
-    }
-
-    #[test]
     fn colon_commands() {
         let mut app = App::new(vec![]);
         type_str(&mut app, ":w");
@@ -3042,14 +2739,15 @@ mod tests {
     #[test]
     fn pending_key_is_cancelled_by_esc() {
         let mut app = App::new(vec![]);
-        type_str(&mut app, "d");
-        assert_eq!(app.pending_keys(), "d");
+        app.set_response(Ok(sample_response("hello world")));
+        app.focus = Focus::Response;
+        type_str(&mut app, "y");
+        assert_eq!(app.pending_keys(), "y");
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.pending_keys(), "");
         // オペレータ待ちの q は終了しない
-        type_str(&mut app, "d");
+        type_str(&mut app, "y");
         assert_eq!(app.handle_key(key(KeyCode::Char('q'))), Action::None);
-        assert_eq!(app.url.text(), "https://httpbin.org/get");
     }
 
     fn app_with_config(config: &str) -> App {
@@ -3073,34 +2771,54 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_g_opens_focused_field_in_external_editor() {
+    fn edit_keys_open_focused_field_in_external_editor() {
         let mut app = App::new(vec![Request {
             url: "http://a".into(),
             body: "{\"a\":1}".into(),
             ..Default::default()
         }]);
-        assert_eq!(
-            app.handle_key(ctrl('g')),
-            Action::EditText {
-                field: TextField::Url,
-                text: "http://a".into(),
-                line: 1,
-            }
-        );
+        for ev in [
+            key(KeyCode::Char('i')),
+            key(KeyCode::Char('a')),
+            key(KeyCode::Char('I')),
+            key(KeyCode::Char('A')),
+            key(KeyCode::Enter),
+            key(KeyCode::Char('o')),
+            key(KeyCode::Char('O')),
+            key(KeyCode::Char('s')),
+            key(KeyCode::Char('S')),
+            key(KeyCode::Char('c')),
+            key(KeyCode::Char('C')),
+            ctrl('g'),
+        ] {
+            assert_eq!(
+                app.handle_key(ev),
+                Action::EditText {
+                    field: TextField::Url,
+                    text: "http://a".into(),
+                    line: 1,
+                },
+                "{ev:?}"
+            );
+        }
         app.focus = Focus::Request;
         app.request_tab = RequestTab::Body;
-        assert_eq!(
-            app.handle_key(ctrl('g')),
-            Action::EditText {
-                field: TextField::Body,
-                text: "{\"a\":1}".into(),
-                line: 1,
-            }
-        );
-        // Insert モードからでも :edit で開ける (Normal に戻る)
-        type_str(&mut app, "i");
-        assert_eq!(app.mode, Mode::Editing);
-        app.handle_key(key(KeyCode::Esc));
+        for ev in [
+            key(KeyCode::Char('i')),
+            key(KeyCode::Enter),
+            key(KeyCode::Char('o')),
+            ctrl('g'),
+        ] {
+            assert_eq!(
+                app.handle_key(ev),
+                Action::EditText {
+                    field: TextField::Body,
+                    text: "{\"a\":1}".into(),
+                    line: 1,
+                },
+                "{ev:?}"
+            );
+        }
         type_str(&mut app, ":edit");
         assert!(matches!(
             app.handle_key(key(KeyCode::Enter)),
@@ -3116,7 +2834,93 @@ mod tests {
     }
 
     #[test]
-    fn external_edit_is_applied_and_undoable() {
+    fn y_copies_whole_text_field() {
+        let mut app = App::new(vec![Request {
+            url: "http://a".into(),
+            body: "{\n  \"a\": 1\n}".into(),
+            ..Default::default()
+        }]);
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('y'))),
+            Action::Copy("http://a".into())
+        );
+        assert!(app.status.contains("URL"), "{}", app.status);
+
+        app.focus = Focus::Request;
+        app.request_tab = RequestTab::Body;
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('y'))),
+            Action::Copy("{\n  \"a\": 1\n}".into())
+        );
+        assert!(app.status.contains("Body"), "{}", app.status);
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('Y'))),
+            Action::Copy("{\n  \"a\": 1\n}".into())
+        );
+
+        // 空の欄ではコピーしない
+        app.request_tab = RequestTab::Headers;
+        assert_eq!(app.handle_key(key(KeyCode::Char('y'))), Action::None);
+        assert!(app.status.contains("Headers"), "{}", app.status);
+    }
+
+    #[test]
+    fn field_scroll_moves_opens_at_top_line_and_resets() {
+        let lines: Vec<String> = (1..=30).map(|i| format!("line{i}")).collect();
+        let mut app = App::new(vec![
+            Request {
+                url: "http://a".into(),
+                body: lines.join("\n"),
+                ..Default::default()
+            },
+            Request {
+                url: "http://b".into(),
+                ..Default::default()
+            },
+        ]);
+        app.focus = Focus::Request;
+        app.request_tab = RequestTab::Body;
+        app.field_height.set(10);
+
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.field_scroll, 1);
+        app.handle_key(ctrl('d'));
+        assert_eq!(app.field_scroll, 6);
+        app.handle_key(ctrl('f'));
+        assert_eq!(app.field_scroll, 16);
+        // 表示中の先頭行から外部エディタを開く
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Char('i'))),
+            Action::EditText {
+                field: TextField::Body,
+                line: 17,
+                ..
+            }
+        ));
+        app.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(app.field_scroll, 20);
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.field_scroll, 20);
+        type_str(&mut app, "gg");
+        assert_eq!(app.field_scroll, 0);
+
+        // タブを変えると 0 に戻る
+        app.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(app.field_scroll, 20);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.field_scroll, 0);
+
+        // リクエストを変えると 0 に戻る
+        app.handle_key(key(KeyCode::BackTab));
+        app.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(app.field_scroll, 20);
+        app.focus = Focus::Collection;
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.field_scroll, 0);
+    }
+
+    #[test]
+    fn external_edit_is_applied() {
         let mut app = App::new(vec![Request {
             url: "http://a".into(),
             ..Default::default()
@@ -3130,8 +2934,6 @@ mod tests {
         assert_eq!(req.headers.len(), 2);
         assert!(!req.headers[1].enabled);
         assert!(app.curl_text.contains("Accept: */*"));
-        type_str(&mut app, "u");
-        assert_eq!(app.headers.text(), "");
 
         app.apply_external_edit(TextField::Url, "http://b\n");
         assert_eq!(app.url.text(), "http://b");
@@ -3153,7 +2955,11 @@ mod tests {
         assert!(app.status.contains("Headers line 2"), "{}", app.status);
         assert!(app.status.contains(":edit"));
         assert_eq!(app.headers.cursor().0, 1);
-        // カーソルの行から開き直せる
+        // 問題の行が EditText.line に入る
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Char('i'))),
+            Action::EditText { line: 2, .. }
+        ));
         assert!(matches!(
             app.handle_key(ctrl('g')),
             Action::EditText { line: 2, .. }
@@ -3170,11 +2976,24 @@ mod tests {
         app.apply_external_edit(TextField::Headers, "Content-Type: application/json");
         assert!(app.status.contains("applied"), "{}", app.status);
 
-        // JSON の Body は壊れた位置を知らせる
+        // JSON の Body は壊れた位置を知らせ、見えるようにスクロールする
         app.request_tab = RequestTab::Body;
-        app.apply_external_edit(TextField::Body, "{\n  \"a\": 1,\n}\n");
-        assert!(app.status.contains("Body line 3"), "{}", app.status);
-        assert_eq!(app.body.cursor().0, 2);
+        app.field_height.set(3);
+        app.apply_external_edit(
+            TextField::Body,
+            "{\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": 3,\n  \"d\": 4,\n}\n",
+        );
+        assert!(app.status.contains("Body line 6"), "{}", app.status);
+        assert_eq!(app.body.cursor().0, 5);
+        assert_eq!(app.field_scroll, 3);
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::EditText {
+                field: TextField::Body,
+                line: 6,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -3255,14 +3074,13 @@ mod tests {
             app.handle_key(key(KeyCode::Char('w'))),
             Action::Save(_)
         ));
-        // Space は右移動 (既定) ではなくキー列の 1 打鍵目として使われた
-        assert_eq!(app.url.cursor(), (0, 7));
+        // Space はキー列の 1 打鍵目として使われた
         assert_eq!(app.handle_key(key(KeyCode::F(2))), Action::EditConfig);
         assert!(matches!(app.handle_key(ctrl('g')), Action::Send(_)));
 
-        // コンテキストが合うときだけ効く: URL では x は 1 文字削除のまま
+        // コンテキストが合うときだけ効く: URL では x は何もしない
         app.handle_key(key(KeyCode::Char('x')));
-        assert_eq!(app.url.text(), "http://");
+        assert_eq!(app.url.text(), "http://a");
         assert_eq!(app.collection.len(), 1);
         app.handle_key(ctrl('h'));
         app.handle_key(key(KeyCode::Char('o')));
@@ -3272,15 +3090,15 @@ mod tests {
     }
 
     #[test]
-    fn custom_sequence_in_insert_mode() {
+    fn custom_sequence_in_command_mode() {
         let mut app = app_with_config(
-            r#"{ "keymap": [ { "context": "Insert", "bindings": { "j k": "vim::NormalMode" } } ] }"#,
+            r#"{ "keymap": [ { "context": "Command", "bindings": { "j k": "command::Cancel" } } ] }"#,
         );
-        app.handle_key(key(KeyCode::Char('A')));
+        app.handle_key(key(KeyCode::Char(':')));
         type_str(&mut app, "jxjjk");
         // 続きが来なかった j は普通の文字として入力される
         assert_eq!(app.mode, Mode::Normal);
-        assert_eq!(app.url.text(), "http://ajxj");
+        assert_eq!(app.command.text(), "jxj");
     }
 
     fn app_with_vimrc(lines: &[&str]) -> App {
@@ -3290,28 +3108,27 @@ mod tests {
     }
 
     #[test]
-    fn vimrc_imap_jj_to_escape() {
-        let mut app = app_with_vimrc(&["imap jj <Esc>"]);
-        type_str(&mut app, "A");
-        type_str(&mut app, "x");
-        assert_eq!(app.url.text(), "http://ax");
+    fn vimrc_cmap_and_ignored_imap() {
+        let mut app = app_with_vimrc(&["imap jj <Esc>", "cmap jj <Esc>"]);
+        type_str(&mut app, ":x");
+        assert_eq!(app.command.text(), "x");
         // 1 つ目の j は続きを待つ
         type_str(&mut app, "j");
-        assert_eq!(app.url.text(), "http://ax");
+        assert_eq!(app.command.text(), "x");
         assert_eq!(app.pending_keys(), "j");
         assert!(app.key_deadline().is_some());
         type_str(&mut app, "j");
         assert_eq!(app.mode, Mode::Normal);
-        assert_eq!(app.url.text(), "http://ax");
+        assert_eq!(app.command.text(), "x");
         assert_eq!(app.key_deadline(), None);
 
         // 続きが別のキーなら j はそのまま入力される
-        type_str(&mut app, "Ajkj");
-        assert_eq!(app.url.text(), "http://axjk");
-        assert_eq!(app.mode, Mode::Editing);
+        type_str(&mut app, ":jkj");
+        assert_eq!(app.command.text(), "jk");
+        assert_eq!(app.mode, Mode::Command);
         // タイムアウトでも j として入力される
         assert_eq!(app.key_timeout(), Action::None);
-        assert_eq!(app.url.text(), "http://axjkj");
+        assert_eq!(app.command.text(), "jkj");
         assert_eq!(app.pending_keys(), "");
         // Normal モードでは j はマッピングされない
         app.handle_key(key(KeyCode::Esc));
@@ -3336,10 +3153,12 @@ mod tests {
         ));
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(app.handle_key(key(KeyCode::Char('q'))), Action::None);
-        // Space の後のタイムアウトは既定の Space (右へ) として動く
+        // Space の後のタイムアウトは Response ビューで既定の Space (右へ) として動く
+        app.set_response(Ok(sample_response("hello")));
+        app.focus = Focus::Response;
         type_str(&mut app, "0 ");
         app.key_timeout();
-        assert_eq!(app.url.cursor(), (0, 1));
+        assert_eq!(app.response_body_view.cursor(), (0, 1));
         app.handle_key(key(KeyCode::Char(' ')));
         assert!(matches!(
             app.handle_key(key(KeyCode::Char('q'))),
@@ -3351,17 +3170,20 @@ mod tests {
     fn vimrc_recursive_and_noremap() {
         // map は展開後のキーにもマッピングを適用し、noremap は適用しない
         let mut app = app_with_vimrc(&["nmap X Y", "nmap Y $", "nnoremap Z X"]);
+        app.set_response(Ok(sample_response("hello world")));
+        app.focus = Focus::Response;
         type_str(&mut app, "X");
-        assert_eq!(app.url.cursor(), (0, 7));
+        assert_eq!(app.response_body_view.cursor(), (0, 10));
         type_str(&mut app, "0Z");
-        // Z → X (マッピングしない) → 既定の X (前の 1 文字を削除) は行頭なので何もしない
-        assert_eq!(app.url.cursor(), (0, 0));
-        assert_eq!(app.url.text(), "http://a");
+        // Z → X (マッピングしない) → X は未割り当てなので動かない
+        assert_eq!(app.response_body_view.cursor(), (0, 0));
 
         // 右辺が左辺で始まるときは、最初のキーを再びマッピングしない
-        let mut app = app_with_vimrc(&["nmap x xl"]);
-        type_str(&mut app, "0x");
-        assert_eq!(app.url.text(), "ttp://a");
+        let mut app = app_with_vimrc(&["nmap l lj"]);
+        app.set_response(Ok(sample_response("hello\nworld")));
+        app.focus = Focus::Response;
+        type_str(&mut app, "0l");
+        assert_eq!(app.response_body_view.cursor(), (1, 1));
 
         // 無限に再帰するマッピングは止める
         let mut app = app_with_vimrc(&["nmap a b", "nmap b a"]);
@@ -3389,46 +3211,48 @@ mod tests {
             "vnoremap Y y",
             "onoremap L $",
             "cnoremap <C-a> config",
-            "inoremap <C-l> <Right>",
+            "map! <C-l> !",
             "set notimeout",
         ]);
-        // オペレータの後: dL で行末まで削除
-        type_str(&mut app, "0wdL");
-        assert_eq!(app.url.text(), "http");
-        // : コマンドライン
+        app.set_response(Ok(sample_response("http://a")));
+        app.focus = Focus::Response;
+        // オペレータの後: yL で行末までヤンク
+        type_str(&mut app, "0wy");
+        assert_eq!(copied(app.handle_key(key(KeyCode::Char('L')))), "://a");
+        // : コマンドライン (cnoremap / map! の両方が効く)
         type_str(&mut app, ":");
         app.handle_key(ctrl('a'));
         assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::EditConfig);
+        type_str(&mut app, ":q");
+        app.handle_key(ctrl('l'));
+        assert_eq!(app.command.text(), "q!");
+        app.handle_key(key(KeyCode::Esc));
         // Visual
         type_str(&mut app, "0vl");
         assert_eq!(copied(app.handle_key(key(KeyCode::Char('Y')))), "ht");
-        // Insert
-        type_str(&mut app, "0i");
-        app.handle_key(ctrl('l'));
-        type_str(&mut app, "X");
-        assert_eq!(app.url.text(), "hXttp");
         // notimeout: 待ち時間なし (続きのキーが無いマッピングでは待たない)
         assert_eq!(app.key_deadline(), None);
     }
 
     #[test]
     fn operators_follow_rebound_keys() {
-        // d を無効にして x をオペレータに、L を行末へのモーションにする
+        // y を無効にして x をヤンクオペレータに、L を行末へのモーションにする
         let mut app = app_with_config(
-            r#"{ "keymap": [ { "context": "Normal && Editor", "bindings": {
-                "d": null,
-                "x": "vim::Delete",
+            r#"{ "keymap": [ { "context": "Normal && TextView", "bindings": {
+                "y": null,
+                "x": "vim::Yank",
                 "shift-l": "vim::MoveToLineEnd"
             } } ] }"#,
         );
-        type_str(&mut app, "0wd");
+        app.set_response(Ok(sample_response("http://a")));
+        app.focus = Focus::Response;
+        type_str(&mut app, "0wy");
         assert_eq!(app.pending_keys(), "");
         type_str(&mut app, "x");
         assert_eq!(app.pending_keys(), "x");
-        type_str(&mut app, "L");
-        assert_eq!(app.url.text(), "http");
-        type_str(&mut app, "xx");
-        assert_eq!(app.url.text(), "");
+        assert_eq!(copied(app.handle_key(key(KeyCode::Char('L')))), "://a");
+        type_str(&mut app, "x");
+        assert_eq!(copied(app.handle_key(key(KeyCode::Char('x')))), "http://a");
         // g の途中でも Ctrl+C は効く
         type_str(&mut app, "g");
         assert_eq!(app.handle_key(ctrl('c')), Action::Quit);
@@ -3566,24 +3390,6 @@ mod tests {
     }
 
     #[test]
-    fn visual_yank_in_editable_field_keeps_text() {
-        let mut app = App::new(vec![]);
-        type_str(&mut app, "0vllll");
-        // Visual モードでは削除や挿入はできない
-        type_str(&mut app, "xdci");
-        assert_eq!(app.mode, Mode::Visual);
-        let action = app.handle_key(key(KeyCode::Char('y')));
-        assert_eq!(copied(action), "https");
-        assert_eq!(app.url.text(), "https://httpbin.org/get");
-        assert_eq!(app.register.text, "https");
-        // Normal モードの yw もコピーする (dw はコピーしない)
-        type_str(&mut app, "y");
-        assert_eq!(copied(app.handle_key(key(KeyCode::Char('w')))), "https");
-        type_str(&mut app, "d");
-        assert_eq!(app.handle_key(key(KeyCode::Char('w'))), Action::None);
-    }
-
-    #[test]
     fn visual_mode_ends_when_response_is_replaced() {
         let mut app = App::new(vec![]);
         app.set_response(Ok(sample_response("abc")));
@@ -3600,58 +3406,14 @@ mod tests {
     }
 
     #[test]
-    fn user_bindings_cannot_edit_read_only_views() {
-        use crate::keymap::Section;
-        // 読み取り専用ビューや Visual モードに編集コマンドを割り当てても効かない
-        let bindings = [
-            "vim::DeleteChar",
-            "vim::Delete",
-            "vim::PasteAfter",
-            "vim::Insert",
-        ]
-        .iter()
-        .zip(["x", "d", "p", "i"])
-        .map(|(command, key)| (key.to_string(), Some(command.to_string())))
-        .collect::<Vec<_>>();
-        let keymap = Keymap::with_user(&[
-            Section {
-                context: "Normal && TextView".into(),
-                bindings: bindings.clone(),
-            },
-            Section {
-                context: "Visual".into(),
-                bindings,
-            },
-        ])
-        .unwrap();
-        let mut app = App::new(vec![]);
-        app.set_keymap(keymap);
-        app.set_response(Ok(sample_response("hello world")));
-        app.focus = Focus::Response;
-        app.register = Register {
-            text: "zzz".into(),
-            linewise: false,
-        };
-        type_str(&mut app, "xdwpi");
-        assert_eq!(app.mode, Mode::Normal);
-        type_str(&mut app, "vexdpi");
-        assert_eq!(app.mode, Mode::Visual);
-        assert_eq!(app.response_body_view.text(), "hello world");
-    }
-
-    #[test]
-    fn params_edits_sync_to_url_and_support_toggle_and_undo() {
+    fn params_edits_sync_to_url_and_support_toggle() {
         let mut app = App::new(vec![Request {
             url: "https://example.com/search#top".into(),
             ..Default::default()
         }]);
         app.handle_key(ctrl('j')); // Request (Params)
         assert_eq!(app.request_tab, RequestTab::Params);
-        app.handle_key(key(KeyCode::Char('i')));
-        type_str(&mut app, "q=hello world");
-        app.handle_key(key(KeyCode::Enter));
-        type_str(&mut app, "lang=日本");
-        app.handle_key(key(KeyCode::Esc));
+        app.apply_external_edit(TextField::Params, "q=hello world\nlang=日本\n");
 
         assert_eq!(
             app.url.text(),
@@ -3664,16 +3426,14 @@ mod tests {
         );
 
         // 先頭に # を付けて 2 行目を無効化すると URL からも外れる
-        app.handle_key(key(KeyCode::Char('I')));
-        type_str(&mut app, "# ");
-        app.handle_key(key(KeyCode::Esc));
+        app.apply_external_edit(TextField::Params, "q=hello world\n# lang=日本\n");
         assert_eq!(
             app.url.text(),
             "https://example.com/search?q=hello+world#top"
         );
 
-        // Undo で 2 行目の有効化が戻り、URL にも戻る
-        app.handle_key(key(KeyCode::Char('u')));
+        // 2 行目を再度有効化すると URL にも戻る
+        app.apply_external_edit(TextField::Params, "q=hello world\nlang=日本\n");
         assert_eq!(
             app.url.text(),
             "https://example.com/search?q=hello+world&lang=%E6%97%A5%E6%9C%AC#top"
@@ -3692,7 +3452,7 @@ mod tests {
     }
 
     #[test]
-    fn url_edits_and_paste_sync_to_params_preserving_disabled_lines() {
+    fn url_edits_sync_to_params_preserving_disabled_lines() {
         let mut app = App::new(vec![Request {
             url: "https://example.com/search".into(),
             params: vec![KeyValue::new("q", "rust"), KeyValue::disabled("page", "2")],
@@ -3702,35 +3462,28 @@ mod tests {
         assert_eq!(app.url.text(), "https://example.com/search?q=rust");
         assert_eq!(app.params.text(), "q=rust\n# page=2");
 
-        // URL 欄にクエリを追記すると Params 欄にもリアルタイム反映され、# page=2 は残る
-        app.handle_key(key(KeyCode::Char('A')));
-        type_str(&mut app, "&lang=%E6%97%A5%E6%9C%AC");
+        // URL 欄にクエリを追記すると Params 欄にも反映され、# page=2 は残る
+        app.apply_external_edit(
+            TextField::Url,
+            "https://example.com/search?q=rust&lang=%E6%97%A5%E6%9C%AC\n",
+        );
         assert_eq!(app.params.text(), "q=rust\n# page=2\nlang=日本");
-        app.handle_key(key(KeyCode::Esc));
 
         // ベース URL だけ編集しても Params 欄の空行や書式を壊さない
         app.params.set_text("q = rust\n\n# page=2\nlang=日本");
         app.last_synced_params = app.params.text();
-        app.handle_key(key(KeyCode::Char('0')));
-        app.handle_key(key(KeyCode::Char('c')));
-        app.handle_key(key(KeyCode::Char('w')));
-        type_str(&mut app, "http");
-        app.handle_key(key(KeyCode::Esc));
+        app.apply_external_edit(
+            TextField::Url,
+            "http://example.com/search?q=rust&lang=%E6%97%A5%E6%9C%AC\n",
+        );
         assert_eq!(app.params.text(), "q = rust\n\n# page=2\nlang=日本");
 
-        // ブラケットペーストで URL を丸ごと差し替えると Params 欄に展開される
-        app.handle_key(key(KeyCode::Char('A')));
-        app.handle_key(ctrl('u'));
-        assert_eq!(app.params.text(), "# page=2");
-        app.handle_event(Event::Paste(
-            "https://api.example.com/v2?a=1&b=hello%20world".into(),
-        ));
-        assert_eq!(app.params.text(), "# page=2\na=1\nb=hello world");
-        app.handle_key(key(KeyCode::Esc));
-
-        // Undo でペースト前に戻り、Params 欄も追従する
-        app.handle_key(key(KeyCode::Char('u')));
-        assert_eq!(app.params.text(), "# page=2\nq=rust\nlang=日本");
+        // URL を丸ごと差し替えると Params 欄に展開され、無効行は残る
+        app.apply_external_edit(
+            TextField::Url,
+            "https://api.example.com/v2?a=1&b=hello%20world\n",
+        );
+        assert_eq!(app.params.text(), "a=1\n# page=2\nb=hello world");
     }
 
     #[test]
