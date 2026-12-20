@@ -393,11 +393,17 @@ impl TextEditor {
             .sum()
     }
 
+    /// `(row, col)` が何番目の表示行か。
+    pub fn visual_row_at(&self, row: usize, col: usize, width: usize) -> usize {
+        let row = row.min(self.lines.len().saturating_sub(1));
+        let above: usize = (0..row).map(|r| self.wrapped_rows(r, width)).sum();
+        let starts = self.wrap_starts(row, width);
+        above + starts.iter().rposition(|s| *s <= col).unwrap_or(0)
+    }
+
     /// カーソルのある表示行 (先頭から数えた番号)。
     pub fn cursor_visual_row(&self, width: usize) -> usize {
-        let above: usize = (0..self.row).map(|row| self.wrapped_rows(row, width)).sum();
-        let starts = self.wrap_starts(self.row, width);
-        above + starts.iter().rposition(|s| *s <= self.col).unwrap_or(0)
+        self.visual_row_at(self.row, self.col, width)
     }
 
     /// カーソルの、折り返した表示行の中での表示列。

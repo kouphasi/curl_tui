@@ -212,6 +212,15 @@ impl TextField {
             TextField::Body => "Body",
         }
     }
+
+    fn index(self) -> usize {
+        match self {
+            TextField::Url => 0,
+            TextField::Params => 1,
+            TextField::Headers => 2,
+            TextField::Body => 3,
+        }
+    }
 }
 
 /// main ループに実行してほしい副作用。
@@ -324,10 +333,15 @@ pub struct App {
     last_synced_params: String,
     pub headers: TextEditor,
     pub body: TextEditor,
-    /// Request ペインのテキスト欄 (Params / Headers / Body) の縦スクロール位置
-    pub field_scroll: u16,
+    /// Request ペインのテキスト欄 (Params / Headers / Body) の縦スクロール位置 (折り返し後の行数)
+    pub field_scroll: Cell<u16>,
+    /// 直近の描画での Request テキスト欄の表示幅 (折り返し計算に使う。0 なら折り返さない)
+    pub field_width: Cell<u16>,
     /// 直近の描画での Request テキスト欄の表示高さ (Ctrl+D などのページ送りに使う)
     pub field_height: Cell<u16>,
+    /// 各テキスト欄で検出された書式エラー / 警告の行番号 (0 始まり)。
+    /// スクロールしても保持し、その欄の編集が反映されたときに消す
+    problem_lines: [Option<usize>; 4],
     pub rename: TextEditor,
     /// cURL タブの表示内容 (読み取り専用)。キー入力のたびにリクエストから作り直す
     pub curl_view: TextEditor,
@@ -420,8 +434,10 @@ impl App {
             last_synced_params: String::new(),
             headers: TextEditor::multi_line(""),
             body: TextEditor::multi_line(""),
-            field_scroll: 0,
+            field_scroll: Cell::new(0),
+            field_width: Cell::new(0),
             field_height: Cell::new(0),
+            problem_lines: [None; 4],
             rename: TextEditor::single_line(""),
             curl_view: TextEditor::multi_line(""),
             curl_text: String::new(),
@@ -492,6 +508,7 @@ impl App {
             if let Some(new_params) = model::merge_query_into_params_text(&params_now, query) {
                 self.params.set_text(&new_params);
                 self.params.set_cursor(0, 0);
+                self.problem_lines[TextField::Params.index()] = None;
             }
         } else if params_changed && !url_changed {
             let before_enabled: Vec<_> = model::parse_params(&self.last_synced_params)
@@ -539,7 +556,8 @@ impl App {
         ] {
             ed.set_cursor(0, 0);
         }
-        self.field_scroll = 0;
+        self.field_scroll.set(0);
+        self.problem_lines = [None; 4];
         self.last_synced_url = self.url.text();
         self.last_synced_params = self.params.text();
     }
@@ -568,19 +586,10 @@ impl App {
         }
     }
 
-    fn request_field_mut(&mut self) -> Option<&mut TextEditor> {
-        match self.request_tab {
-            RequestTab::Params => Some(&mut self.params),
-            RequestTab::Headers => Some(&mut self.headers),
-            RequestTab::Body => Some(&mut self.body),
-            RequestTab::Curl => None,
-        }
-    }
-
     fn set_request_tab(&mut self, tab: RequestTab) {
         if self.request_tab != tab {
             self.request_tab = tab;
-            self.field_scroll = 0;
+            self.field_scroll.set(0);
         }
     }
 
@@ -1002,6 +1011,15 @@ impl App {
         }
     }
 
+    fn field(&self, field: TextField) -> &TextEditor {
+        match field {
+            TextField::Url => &self.url,
+            TextField::Params => &self.params,
+            TextField::Headers => &self.headers,
+            TextField::Body => &self.body,
+        }
+    }
+
     fn field_mut(&mut self, field: TextField) -> &mut TextEditor {
         match field {
             TextField::Url => &mut self.url,
@@ -1022,13 +1040,13 @@ impl App {
             .to_string();
             return Action::None;
         };
-        let ed = self.field_mut(field);
-        let text = ed.text();
-        let row = ed.cursor().0;
-        let line = if row > 0 {
+        let text = self.field(field).text();
+        let line = if let Some(row) = self.problem_lines[field.index()] {
             row + 1
         } else if field != TextField::Url {
-            self.field_scroll as usize + 1
+            let top = (self.field_scroll.get() as usize).min(self.max_field_scroll() as usize);
+            let width = self.field_width.get() as usize;
+            self.field(field).pos_at_visual(top, 0, width).0 + 1
         } else {
             1
         };
@@ -1060,6 +1078,7 @@ impl App {
             .strip_suffix("\r\n")
             .or_else(|| text.strip_suffix('\n'))
             .unwrap_or(text);
+        self.problem_lines[field.index()] = None;
         let ed = self.field_mut(field);
         if ed.text() == text {
             self.status = tf!("{f}: no changes", "{f}: 変更なし", f = field.name());
@@ -1070,7 +1089,8 @@ impl App {
         ed.set_cursor(0, 0);
         self.commit();
         self.sync_curl_view();
-        self.field_scroll = self.field_scroll.min(self.max_field_scroll());
+        self.field_scroll
+            .set(self.field_scroll.get().min(self.max_field_scroll()));
         self.status = tf!(
             "{f}: applied the edit",
             "{f}: 編集内容を反映しました",
@@ -1079,7 +1099,7 @@ impl App {
         self.report_edit_problems(field);
     }
 
-    /// 外部エディタで編集した欄を検査し、問題があれば最初の位置に内部カーソルを置き、
+    /// 外部エディタで編集した欄を検査し、問題があれば最初の行を覚えて
     /// その行が見えるようにスクロールする。次の `:edit` で該当行から開ける。
     fn report_edit_problems(&mut self, field: TextField) {
         let diags = self.diagnostics(field);
@@ -1088,10 +1108,11 @@ impl App {
         };
         let msg = describe_problem(field, first, diags.len() - 1);
         let line = first.line;
+        self.problem_lines[field.index()] = Some(line);
         let ed = self.field_mut(field);
         ed.set_cursor(line, first.col);
         ed.clamp_normal();
-        self.scroll_field_to_show(field, line);
+        self.scroll_field_to_show(field, line, first.col);
         self.status = if first.severity == Severity::Error {
             tf!("{msg} — :edit to fix it", "{msg} — :edit で直せます")
         } else {
@@ -1151,10 +1172,11 @@ impl App {
         };
         self.set_request_tab(tab);
         self.set_focus(Focus::Request);
+        self.problem_lines[field.index()] = Some(d.line);
         let ed = self.field_mut(field);
         ed.set_cursor(d.line, d.col);
         ed.clamp_normal();
-        self.scroll_field_to_show(field, d.line);
+        self.scroll_field_to_show(field, d.line, d.col);
     }
 
     /// フォーカス中のペインが編集できるテキスト欄か。
@@ -1417,16 +1439,10 @@ impl App {
                 self.scroll_field_by(-(self.field_page_size(false) as i32));
             }
             C::EditorScrollToTop if self.focus == Focus::Request => {
-                self.field_scroll = 0;
-                if let Some(ed) = self.request_field_mut() {
-                    ed.set_cursor(0, 0);
-                }
+                self.field_scroll.set(0);
             }
             C::EditorScrollToBottom if self.focus == Focus::Request => {
-                self.field_scroll = self.max_field_scroll();
-                if let Some(ed) = self.request_field_mut() {
-                    ed.set_cursor(0, 0);
-                }
+                self.field_scroll.set(self.max_field_scroll());
             }
             C::EditorScrollDown
             | C::EditorScrollUp
@@ -1821,27 +1837,27 @@ impl App {
         if half { h / 2 } else { h }
     }
 
-    /// Request テキスト欄 (Params / Headers / Body) の最大スクロール量。
+    /// Request テキスト欄 (Params / Headers / Body) の最大スクロール量 (折り返し後の行数)。
     fn max_field_scroll(&self) -> u16 {
         let Some(ed) = self.request_field() else {
             return 0;
         };
+        let width = self.field_width.get() as usize;
         let height = self.field_height.get().max(1) as usize;
-        ed.line_count()
+        ed.visual_rows(width)
             .saturating_sub(height)
             .min(u16::MAX as usize) as u16
     }
 
     fn scroll_field_by(&mut self, delta: i32) {
-        let next = (self.field_scroll as i32 + delta).clamp(0, self.max_field_scroll() as i32);
-        self.field_scroll = next as u16;
-        if let Some(ed) = self.request_field_mut() {
-            ed.set_cursor(0, 0);
-        }
+        let max = self.max_field_scroll() as i32;
+        let current = (self.field_scroll.get() as i32).min(max);
+        let next = (current + delta).clamp(0, max);
+        self.field_scroll.set(next as u16);
     }
 
-    /// `field` の `line` (0 始まり) が見えるように `field_scroll` を合わせる。
-    fn scroll_field_to_show(&mut self, field: TextField, line: usize) {
+    /// `field` の `(line, col)` (0 始まり) が見えるように `field_scroll` を合わせる。
+    fn scroll_field_to_show(&mut self, field: TextField, line: usize, col: usize) {
         let shown = matches!(
             (field, self.request_tab),
             (TextField::Params, RequestTab::Params)
@@ -1851,16 +1867,20 @@ impl App {
         if !shown {
             return;
         }
+        let vrow = self
+            .field(field)
+            .visual_row_at(line, col, self.field_width.get() as usize);
         let height = self.field_height.get().max(1) as usize;
-        let top = self.field_scroll as usize;
-        let top = if line < top {
-            line
-        } else if line >= top + height {
-            line + 1 - height
+        let max = self.max_field_scroll() as usize;
+        let top = (self.field_scroll.get() as usize).min(max);
+        let top = if vrow < top {
+            vrow
+        } else if vrow >= top + height {
+            vrow + 1 - height
         } else {
             top
         };
-        self.field_scroll = top.min(self.max_field_scroll() as usize) as u16;
+        self.field_scroll.set(top.min(max) as u16);
     }
 
     /// 1 ページ (half なら半ページ) 分の行数。
@@ -2956,11 +2976,11 @@ mod tests {
         app.field_height.set(10);
 
         app.handle_key(key(KeyCode::Char('j')));
-        assert_eq!(app.field_scroll, 1);
+        assert_eq!(app.field_scroll.get(), 1);
         app.handle_key(ctrl('d'));
-        assert_eq!(app.field_scroll, 6);
+        assert_eq!(app.field_scroll.get(), 6);
         app.handle_key(ctrl('f'));
-        assert_eq!(app.field_scroll, 16);
+        assert_eq!(app.field_scroll.get(), 16);
         // 表示中の先頭行から外部エディタを開く
         assert!(matches!(
             app.handle_key(key(KeyCode::Char('i'))),
@@ -2971,25 +2991,25 @@ mod tests {
             }
         ));
         app.handle_key(key(KeyCode::Char('G')));
-        assert_eq!(app.field_scroll, 20);
+        assert_eq!(app.field_scroll.get(), 20);
         app.handle_key(key(KeyCode::Char('j')));
-        assert_eq!(app.field_scroll, 20);
+        assert_eq!(app.field_scroll.get(), 20);
         type_str(&mut app, "gg");
-        assert_eq!(app.field_scroll, 0);
+        assert_eq!(app.field_scroll.get(), 0);
 
         // タブを変えると 0 に戻る
         app.handle_key(key(KeyCode::Char('G')));
-        assert_eq!(app.field_scroll, 20);
+        assert_eq!(app.field_scroll.get(), 20);
         app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.field_scroll, 0);
+        assert_eq!(app.field_scroll.get(), 0);
 
         // リクエストを変えると 0 に戻る
         app.handle_key(key(KeyCode::BackTab));
         app.handle_key(key(KeyCode::Char('G')));
-        assert_eq!(app.field_scroll, 20);
+        assert_eq!(app.field_scroll.get(), 20);
         app.focus = Focus::Collection;
         app.handle_key(key(KeyCode::Char('j')));
-        assert_eq!(app.field_scroll, 0);
+        assert_eq!(app.field_scroll.get(), 0);
     }
 
     #[test]
@@ -3058,7 +3078,7 @@ mod tests {
         );
         assert!(app.status.contains("Body line 6"), "{}", app.status);
         assert_eq!(app.body.cursor().0, 5);
-        assert_eq!(app.field_scroll, 3);
+        assert_eq!(app.field_scroll.get(), 3);
         assert!(matches!(
             app.handle_key(key(KeyCode::Enter)),
             Action::EditText {
@@ -3066,6 +3086,108 @@ mod tests {
                 line: 6,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn problem_line_survives_scrolling_until_edit_is_applied() {
+        let mut app = App::new(vec![Request {
+            method: HttpMethod::Post,
+            url: "http://a".into(),
+            headers: vec![KeyValue::new("Content-Type", "application/json")],
+            ..Default::default()
+        }]);
+        app.focus = Focus::Request;
+        app.request_tab = RequestTab::Body;
+        app.field_height.set(3);
+        app.apply_external_edit(
+            TextField::Body,
+            "{\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": 3,\n  \"d\": 4,\n}\n",
+        );
+        assert_eq!(app.field_scroll.get(), 3);
+
+        // j / k / gg / G でスクロールしてもエラー行 (6 行目) を覚えている
+        app.handle_key(key(KeyCode::Char('j')));
+        type_str(&mut app, "gg");
+        assert_eq!(app.field_scroll.get(), 0);
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Char('i'))),
+            Action::EditText {
+                field: TextField::Body,
+                line: 6,
+                ..
+            }
+        ));
+        app.handle_key(key(KeyCode::Char('G')));
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::EditText {
+                field: TextField::Body,
+                line: 6,
+                ..
+            }
+        ));
+
+        // 1 行目のエラーでも末尾までスクロールした後に 1 行目から開く
+        app.apply_external_edit(
+            TextField::Headers,
+            "BadHeader\nA: 1\nB: 2\nC: 3\nD: 4\nE: 5\n",
+        );
+        app.request_tab = RequestTab::Headers;
+        app.handle_key(key(KeyCode::Char('G')));
+        assert!(app.field_scroll.get() > 0);
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Char('i'))),
+            Action::EditText {
+                field: TextField::Headers,
+                line: 1,
+                ..
+            }
+        ));
+
+        // 編集でエラーを直したらエラー行は消え、表示中の先頭行から開く
+        app.apply_external_edit(
+            TextField::Headers,
+            "Good: 1\nA: 1\nB: 2\nC: 3\nD: 4\nE: 5\n",
+        );
+        app.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(app.field_scroll.get(), 3);
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Char('i'))),
+            Action::EditText {
+                field: TextField::Headers,
+                line: 4,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn wrapped_field_scroll_opens_editor_at_visible_logical_line() {
+        let mut app = App::new(vec![Request {
+            url: "http://a".into(),
+            // 幅 10 で 1 行目が 3 表示行、2 行目が 1 表示行、3 行目が 1 表示行 (計 5 表示行)
+            body: format!("{}\nsecond\nthird", "x".repeat(25)),
+            ..Default::default()
+        }]);
+        app.focus = Focus::Request;
+        app.request_tab = RequestTab::Body;
+        app.field_width.set(10);
+        app.field_height.set(2);
+
+        // 1 表示行下へ送ってもまだ論理 1 行目の途中
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.field_scroll.get(), 1);
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Char('i'))),
+            Action::EditText { line: 1, .. }
+        ));
+        // 末尾 (5 - 2 = 3 表示行目) は論理 2 行目の先頭
+        app.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(app.field_scroll.get(), 3);
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Char('i'))),
+            Action::EditText { line: 2, .. }
         ));
     }
 

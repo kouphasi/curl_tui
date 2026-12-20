@@ -295,17 +295,23 @@ fn edit_config(
     Ok(())
 }
 
-/// テキスト欄の内容を一時ファイルに書いてエディタで開き、閉じたら書き戻す (lazygit と同じ方式)。
-fn edit_text(
-    terminal: &mut DefaultTerminal,
-    app: &mut App,
+/// 外部エディタに渡す一時ファイルを、他ユーザーから読めない一時ディレクトリ (0700) の
+/// 中に権限 0600 で作成して内容を書き込む。戻り値の `TempDir` がドロップされると
+/// ディレクトリごと (エディタのバックアップやスワップも含めて) 削除される。
+fn create_temp_edit_file(
     field: TextField,
     text: &str,
-    line: usize,
-) -> Result<()> {
-    let path = std::env::temp_dir().join(format!(
-        "curl_tui-{}-{}.{}",
-        std::process::id(),
+) -> std::io::Result<(tempfile::TempDir, PathBuf)> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("curl_tui-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.tempdir()?;
+    let path = dir.path().join(format!(
+        "{}.{}",
         field.name().to_ascii_lowercase(),
         temp_extension(field, text)
     ));
@@ -315,16 +321,40 @@ fn edit_text(
     } else {
         format!("{text}\n")
     };
-    if let Err(e) = std::fs::write(&path, content) {
-        app.status = tf!(
-            "Cannot create a temporary file: {e}",
-            "一時ファイルを作れません: {e}"
-        );
-        return Ok(());
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    let mut file = opts.open(&path)?;
+    file.write_all(content.as_bytes())?;
+    // Windows や rename 保存するエディタのためにハンドルを閉じてから渡す
+    drop(file);
+    Ok((dir, path))
+}
+
+/// テキスト欄の内容を一時ファイルに書いてエディタで開き、閉じたら書き戻す (lazygit と同じ方式)。
+fn edit_text(
+    terminal: &mut DefaultTerminal,
+    app: &mut App,
+    field: TextField,
+    text: &str,
+    line: usize,
+) -> Result<()> {
+    let (_dir, path) = match create_temp_edit_file(field, text) {
+        Ok(created) => created,
+        Err(e) => {
+            app.status = tf!(
+                "Cannot create a temporary file: {e}",
+                "一時ファイルを作れません: {e}"
+            );
+            return Ok(());
+        }
+    };
     let result = run_editor(terminal, &path, Some(line))?;
     let edited = std::fs::read_to_string(&path);
-    let _ = std::fs::remove_file(&path);
     match (result, edited) {
         (Err(msg), _) => app.status = msg,
         (Ok(()), Err(e)) => {
@@ -607,4 +637,37 @@ fn update_placement(
     out.flush()?;
     *placed = want;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temp_edit_file_is_private_unpredictable_and_cleaned_up() {
+        let (dir1, path1) = create_temp_edit_file(TextField::Body, "{\"secret\":1}").unwrap();
+        let (dir2, path2) = create_temp_edit_file(TextField::Body, "{\"secret\":1}").unwrap();
+        assert_ne!(dir1.path(), dir2.path());
+        assert_ne!(path1, path2);
+        assert_eq!(path1.extension().and_then(|s| s.to_str()), Some("json"));
+        assert_eq!(std::fs::read_to_string(&path1).unwrap(), "{\"secret\":1}\n");
+
+        let (_dir_empty, path_empty) = create_temp_edit_file(TextField::Headers, "").unwrap();
+        assert_eq!(path_empty.extension().and_then(|s| s.to_str()), Some("txt"));
+        assert_eq!(std::fs::read_to_string(&path_empty).unwrap(), "");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(dir1.path()).unwrap().permissions().mode() & 0o777;
+            let file_mode = std::fs::metadata(&path1).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        let dir1_path = dir1.path().to_path_buf();
+        drop(dir1);
+        assert!(!path1.exists());
+        assert!(!dir1_path.exists());
+    }
 }

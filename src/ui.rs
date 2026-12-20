@@ -4,7 +4,7 @@ use ratatui::{
     Frame,
     layout::{Constraint, Flex, Layout, Rect},
     style::{Color, Modifier, Style, Stylize},
-    text::{Line, Span, Text},
+    text::{Line, Span},
     widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap},
 };
 
@@ -290,7 +290,7 @@ fn draw_url(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(method, method_area);
 
     let title = format!(" [2] URL  [{}] ", app.collection[app.selected].name);
-    draw_field(
+    let _ = draw_field(
         frame,
         &app.url,
         block(app, Focus::Url, title),
@@ -317,46 +317,50 @@ fn draw_request(frame: &mut Frame, app: &App, area: Rect) {
     let [tab_area, body_area] =
         Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
     frame.render_widget(tabs, tab_area);
+    app.field_width.set(body_area.width);
     app.field_height.set(body_area.height);
 
     let editor = match app.request_tab {
         RequestTab::Params => {
-            draw_field(
+            let scroll = draw_field(
                 frame,
                 &app.params,
                 Block::new(),
                 body_area,
-                app.field_scroll,
+                app.field_scroll.get(),
                 t!(
                     "key=value  (one per line / # to disable)",
                     "key=value  (1 行 1 件 / # で無効化)"
                 ),
             );
+            app.field_scroll.set(scroll);
             None
         }
         RequestTab::Headers => {
-            draw_field(
+            let scroll = draw_field(
                 frame,
                 &app.headers,
                 Block::new(),
                 body_area,
-                app.field_scroll,
+                app.field_scroll.get(),
                 t!(
                     "Header-Name: value  (one per line / # to disable)",
                     "Header-Name: value  (1 行 1 件 / # で無効化)"
                 ),
             );
+            app.field_scroll.set(scroll);
             None
         }
         RequestTab::Body => {
-            draw_field(
+            let scroll = draw_field(
                 frame,
                 &app.body,
                 Block::new(),
                 body_area,
-                app.field_scroll,
+                app.field_scroll.get(),
                 t!("Request body", "リクエストボディ"),
             );
+            app.field_scroll.set(scroll);
             None
         }
         RequestTab::Curl => Some(draw_view(
@@ -396,8 +400,9 @@ fn tab_rects(area: Rect, widths: &[usize]) -> Vec<Rect> {
         .collect()
 }
 
-/// テキスト欄 (URL / Params / Headers / Body) を描画する。
-/// カーソルは表示せず、縦スクロール位置 (`scroll_y`) で表示範囲を決める。
+/// テキスト欄 (URL / Params / Headers / Body) を折り返して描画する。
+/// カーソルは表示せず、縦スクロール位置 (`scroll_y`, 折り返し後の行数) で表示範囲を決める。
+/// 実際に描画したスクロール位置 (範囲内に丸めた値) を返す。
 fn draw_field(
     frame: &mut Frame,
     editor: &TextEditor,
@@ -405,29 +410,53 @@ fn draw_field(
     area: Rect,
     scroll_y: u16,
     placeholder: &str,
-) {
-    let text: Text = if editor.is_empty() {
-        Text::from(
-            Span::raw(placeholder.to_string())
-                .fg(Color::DarkGray)
-                .italic(),
-        )
-    } else {
-        Text::from(
-            editor
-                .lines()
-                .iter()
-                .map(|l| Line::from(l.as_str()))
-                .collect::<Vec<_>>(),
-        )
-    };
-    let max_scroll = editor.line_count().saturating_sub(1).min(u16::MAX as usize) as u16;
-    frame.render_widget(
-        Paragraph::new(text)
-            .block(blk)
-            .scroll((scroll_y.min(max_scroll), 0)),
-        area,
-    );
+) -> u16 {
+    let inner = blk.inner(area);
+    frame.render_widget(blk, area);
+    let (width, height) = (inner.width as usize, inner.height as usize);
+    if width == 0 || height == 0 {
+        return scroll_y;
+    }
+    if editor.is_empty() {
+        frame.render_widget(
+            Paragraph::new(
+                Span::raw(placeholder.to_string())
+                    .fg(Color::DarkGray)
+                    .italic(),
+            )
+            .wrap(Wrap { trim: false }),
+            inner,
+        );
+        return 0;
+    }
+    let total = editor.visual_rows(width);
+    let max_scroll = total.saturating_sub(height).min(u16::MAX as usize);
+    let top = (scroll_y as usize).min(max_scroll);
+
+    let mut lines = Vec::new();
+    let mut vrow = 0;
+    for (row, line) in editor.lines().iter().enumerate() {
+        if vrow >= top + height {
+            break;
+        }
+        let rows = editor.wrapped_rows(row, width);
+        if vrow + rows <= top {
+            vrow += rows;
+            continue;
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let starts = editor.wrap_starts(row, width);
+        for (i, start) in starts.iter().enumerate() {
+            if vrow >= top && vrow < top + height {
+                let end = starts.get(i + 1).copied().unwrap_or(chars.len());
+                let segment: String = chars[*start..end].iter().collect();
+                lines.push(Line::from(segment));
+            }
+            vrow += 1;
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+    top as u16
 }
 
 /// 1 行の入力欄 (`:` コマンドライン / リクエスト名の変更) を描画し、カーソルを置く。
@@ -1166,12 +1195,12 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         };
         app.handle_mouse(wheel(MouseEventKind::ScrollDown));
-        assert_eq!(app.field_scroll, 3);
+        assert_eq!(app.field_scroll.get(), 3);
         let scrolled = render(&app);
         assert!(!scrolled.contains("line0"));
         assert!(scrolled.contains("line3"));
         app.handle_mouse(wheel(MouseEventKind::ScrollUp));
-        assert_eq!(app.field_scroll, 0);
+        assert_eq!(app.field_scroll.get(), 0);
     }
 
     #[test]
@@ -1281,5 +1310,93 @@ mod tests {
         assert_eq!(app.focus, Focus::Request);
         let (row, col) = app.curl_view.cursor();
         assert_eq!(app.curl_view.lines()[row].chars().nth(col), Some('h'));
+    }
+
+    fn render_size(app: &App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            let mut x = 0;
+            while x < buf.area.width {
+                let sym = buf[(x, y)].symbol();
+                out.push_str(sym);
+                x += unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn field_wraps_long_lines_and_scrolls_by_visual_rows() {
+        let long_body = format!("{{\"data\":\"{}\",\"tail_marker\":true}}", "a".repeat(100));
+        let mut app = App::new(vec![Request {
+            url: "http://example.com".into(),
+            body: long_body,
+            ..Default::default()
+        }]);
+        app.focus = Focus::Request;
+        app.request_tab = RequestTab::Body;
+        // 幅 60・高さ 25 (Request 本文幅 30・高さ 6) でも 1 行の長い JSON が折り返されて末尾まで見える
+        let screen = render_size(&app, 60, 25);
+        assert!(screen.contains("{\"data\":\"a"), "{screen}");
+        assert!(screen.contains(":true}"), "{screen}");
+
+        // 折り返し後の行数が表示高さを超える場合は G で末尾までスクロールできる
+        let very_long = format!("HEAD_{}_TAIL", "x".repeat(600));
+        app.apply_external_edit(crate::app::TextField::Body, &very_long);
+        let top_screen = render_size(&app, 60, 20);
+        assert!(top_screen.contains("HEAD_"), "{top_screen}");
+        assert!(!top_screen.contains("_TAIL"), "{top_screen}");
+
+        app.handle_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Char('G'),
+        ));
+        assert!(app.field_scroll.get() > 0);
+        let bottom_screen = render_size(&app, 60, 20);
+        assert!(!bottom_screen.contains("HEAD_"), "{bottom_screen}");
+        assert!(bottom_screen.contains("_TAIL"), "{bottom_screen}");
+    }
+
+    #[test]
+    fn field_scroll_clamps_when_viewport_grows() {
+        let lines: Vec<String> = (1..=30).map(|i| format!("row-{i:02}")).collect();
+        let mut app = App::new(vec![Request {
+            url: "http://example.com".into(),
+            body: lines.join("\n"),
+            ..Default::default()
+        }]);
+        app.focus = Focus::Request;
+        app.request_tab = RequestTab::Body;
+
+        // 狭い画面で G を押して末尾までスクロールする
+        render_size(&app, 80, 25);
+        let small_h = app.field_height.get();
+        assert!(small_h < 15, "small_h={small_h}");
+        app.handle_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Char('G'),
+        ));
+        assert_eq!(app.field_scroll.get(), 30 - small_h);
+
+        // 中くらいの高さに広げると余白が出ないように丸められ、直後の k も 1 行ずつ戻る
+        render_size(&app, 80, 50);
+        let mid_h = app.field_height.get();
+        assert!(mid_h > small_h && mid_h < 30, "mid_h={mid_h}");
+        assert_eq!(app.field_scroll.get(), 30 - mid_h);
+        app.handle_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Char('k'),
+        ));
+        assert_eq!(app.field_scroll.get(), 30 - mid_h - 1);
+
+        // 全行が収まる高さまで広げると field_scroll は 0 に丸められ、先頭から末尾まで表示される
+        app.handle_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Char('G'),
+        ));
+        let large = render_size(&app, 80, 90);
+        assert_eq!(app.field_scroll.get(), 0);
+        assert!(large.contains("row-01"), "{large}");
+        assert!(large.contains("row-30"), "{large}");
     }
 }
