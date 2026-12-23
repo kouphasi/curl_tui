@@ -6,23 +6,23 @@ on:
   push:
     tags:
       - "[0-9]+.[0-9]+.[0-9]+"
+  # 手動実行は対象のタグを ref に選ぶ (例: gh workflow run release.yml --ref 0.2.1)。
+  # attestation には実行時の ref とコミットが記録されるため、main から実行して別のタグをビルドすると
+  # 記録と中身が食い違う。タグ以外の ref では build ジョブを動かさない。
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "リリースするタグ (例: 0.2.1)。既存のタグを指定する"
-        required: true
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   BIN_NAME: curl_tui
-  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  TAG: ${{ github.ref_name }}
 
 jobs:
   build:
     name: Build (${{ matrix.target }})
+    if: github.ref_type == 'tag'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -41,8 +41,6 @@ jobs:
             os: windows-latest
     steps:
       - uses: actions/checkout@v7
-        with:
-          ref: ${{ env.TAG }}
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -93,15 +91,28 @@ jobs:
     name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # Release の作成
+      id-token: write # attestation の署名に使う OIDC トークン
+      attestations: write # attestation の保存
+      artifact-metadata: write # attestation に紐づくストレージレコードの作成
     steps:
       - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
 
-      - name: Create release
-        uses: softprops/action-gh-release@v3
+      - name: Attest build provenance
+        uses: actions/attest@v4
         with:
-          tag_name: ${{ env.TAG }}
-          generate_release_notes: true
-          files: dist/*
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+
+      # immutable release は公開後にファイルを追加できない。gh release create は
+      # draft で作成 → 全ファイルをアップロード → 公開、の順に行うのでそのまま使える。
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$TAG" dist/* --verify-tag --title "$TAG" --generate-notes
