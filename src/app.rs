@@ -12,6 +12,7 @@ use ratatui::layout::{Position, Rect};
 
 use crate::curl;
 use crate::editor::TextEditor;
+use crate::embed::EmbeddedEditor;
 use crate::keymap::{Command, ContextSet, Ctx, KeyStroke, Keymap, Lookup};
 use crate::model::{self, HttpMethod, Request, Response};
 use crate::validate::{self, Diagnostic, Severity};
@@ -220,6 +221,19 @@ impl TextField {
     }
 }
 
+/// 埋め込みエディタで編集しているもの。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditTarget {
+    Field(TextField),
+    Config,
+}
+
+/// ペインに埋め込んで動かしているエディタ。
+pub struct Embedded {
+    pub target: EditTarget,
+    pub editor: EmbeddedEditor,
+}
+
 /// main ループに実行してほしい副作用。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -365,6 +379,10 @@ pub struct App {
     pub preview_unavailable: Option<String>,
     /// 直近の描画で Preview タブを表示した領域 (ポップアップ表示中などは None)
     pub preview_area: Cell<Option<Rect>>,
+    /// 埋め込みエディタ。動いている間、入力はエディタに渡す
+    pub embedded: Option<Embedded>,
+    /// 直近の描画で埋め込みエディタを表示した領域
+    pub embed_area: Cell<Option<Rect>>,
     /// 直近の描画での各ペインの位置 (マウス操作用)
     pub regions: RefCell<Regions>,
     pub spinner: usize,
@@ -434,6 +452,8 @@ impl App {
             preview_zoom: PREVIEW_ZOOM_DEFAULT,
             preview_unavailable: None,
             preview_area: Cell::new(None),
+            embedded: None,
+            embed_area: Cell::new(None),
             regions: RefCell::new(Regions::default()),
             spinner: 0,
             status: t!(
@@ -811,6 +831,10 @@ impl App {
     }
 
     pub fn handle_event(&mut self, event: Event) -> Action {
+        if self.embedded.is_some() {
+            self.handle_embedded_event(event);
+            return Action::None;
+        }
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.handle_key(key),
             Event::Paste(text) => {
@@ -827,6 +851,45 @@ impl App {
             }
             _ => Action::None,
         }
+    }
+
+    /// 埋め込みエディタに入力を渡す。アプリ側で受け取るのは全画面表示の切り替えだけ。
+    fn handle_embedded_event(&mut self, event: Event) {
+        if let Event::Key(key) = &event
+            && key.kind != KeyEventKind::Release
+            && self.is_global_zoom(key)
+        {
+            self.toggle_zoom();
+            return;
+        }
+        let Some(Embedded { editor, .. }) = &self.embedded else {
+            return;
+        };
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => editor.send_key(key),
+            Event::Paste(text) => editor.send_paste(&text),
+            Event::Mouse(mouse) => {
+                if let Some(area) = self.embed_area.get() {
+                    editor.send_mouse(mouse, area);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// どこでも有効な 1 打鍵の全画面切り替え (既定では Shift+Esc) か。
+    /// 修飾キーなしの文字や Esc はエディタで使うので、割り当てられていても対象にしない。
+    fn is_global_zoom(&self, key: &KeyEvent) -> bool {
+        let editor_key = key.modifiers.is_empty() && !matches!(key.code, KeyCode::F(_));
+        let zoom = Lookup::Found {
+            command: Command::PaneToggleZoom,
+            global: true,
+        };
+        !editor_key
+            && self
+                .keymap
+                .lookup(ContextSet::default(), &[KeyStroke::from_event(key)])
+                == zoom
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
@@ -2114,6 +2177,33 @@ mod tests {
             size: body.len(),
             ..Default::default()
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn embedded_editor_takes_every_key_but_zoom() {
+        let mut app = App::new(vec![Request::default()]);
+        let editor = EmbeddedEditor::spawn("cat", &[], (20, 5)).unwrap();
+        let target = EditTarget::Field(TextField::Body);
+        app.embedded = Some(Embedded { target, editor });
+        let focus = app.focus;
+        for k in [
+            key(KeyCode::Char(':')),
+            key(KeyCode::Char('1')),
+            key(KeyCode::Tab),
+            key(KeyCode::Esc),
+            ctrl('r'),
+            ctrl('l'),
+        ] {
+            assert_eq!(app.handle_event(Event::Key(k)), Action::None);
+        }
+        assert_eq!(
+            (app.mode, app.focus, app.zoomed),
+            (Mode::Normal, focus, false)
+        );
+        let shift_esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::SHIFT);
+        app.handle_event(Event::Key(shift_esc));
+        assert!(app.zoomed);
     }
 
     #[test]

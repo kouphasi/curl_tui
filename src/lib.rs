@@ -6,6 +6,7 @@ pub mod collection;
 pub mod config;
 pub mod curl;
 pub mod editor;
+pub mod embed;
 pub mod http;
 pub mod i18n;
 pub mod keymap;
