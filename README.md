@@ -46,6 +46,21 @@ macOS でダウンロードしたバイナリが「開発元を検証できな�
 
 ソースからビルドする場合は `cargo install --path .` でインストールできます。
 
+### ダウンロードしたファイルの検証
+
+0.3.1 より後のリリースには、GitHub Actions でビルドしたことを証明する attestation が付いています。
+[GitHub CLI](https://cli.github.com/) があれば、checksum を控えておかなくても検証できます。
+
+```sh
+gh attestation verify curl_tui-<version>-x86_64-unknown-linux-musl.tar.gz \
+  --repo kouphasi/curl_tui \
+  --signer-workflow kouphasi/curl_tui/.github/workflows/release.yml \
+  --source-ref refs/tags/<version>
+```
+
+`--source-ref` で、そのバージョンのタグからビルドされたことまで確認します。
+検証の対象は配布している `.tar.gz` / `.zip` で、展開後のバイナリではありません。
+
 ## 使い方
 
 ```sh
@@ -313,3 +328,8 @@ GitHub Actions (`.github/workflows/release.yml`) が各 OS 向けにビルドし
 git tag 0.2.1
 git push origin 0.2.1
 ```
+
+タグを push し直さずにワークフローを手動で実行するときは、タグを ref に指定します (`gh workflow run release.yml --ref 0.2.1`)。
+
+リポジトリ設定の Releases で「Enable release immutability」を有効にしておくと、公開後のファイルとタグは変更できなくなります。
+公開したリリースに問題があった場合は、同じタグを使い回さず新しいバージョンを出してください。
