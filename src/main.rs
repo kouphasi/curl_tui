@@ -21,8 +21,10 @@ use ratatui::DefaultTerminal;
 use tokio::sync::mpsc;
 
 use curl_tui::{
-    app::{Action, App, Mode, PreviewState, ResponseState, TextField},
-    clipboard, collection, config, http, i18n, kitty,
+    app::{Action, App, EditTarget, Embedded, Mode, PreviewState, ResponseState, TextField},
+    clipboard, collection, config,
+    embed::{self, EmbeddedEditor},
+    http, i18n, kitty,
     model::Response,
     preview, t, tf,
 };
@@ -276,12 +278,83 @@ fn run_editor(
             elapsed,
             has_wait_flag: has_wait_flag(&args),
         })
-        .map_err(|e| {
-            tf!(
-                "Cannot launch the editor `{program}` (check $EDITOR): {e}",
-                "エディタ `{program}` を起動できません ($EDITOR を確認してください): {e}"
-            )
-        }))
+        .map_err(|e| cannot_launch(&program, &e)))
+}
+
+fn cannot_launch(program: &str, e: &dyn std::fmt::Display) -> String {
+    tf!(
+        "Cannot launch the editor `{program}` (check $EDITOR): {e}",
+        "エディタ `{program}` を起動できません ($EDITOR を確認してください): {e}"
+    )
+}
+
+/// エディタで開いているファイル。
+struct EditedFile {
+    path: PathBuf,
+    /// テキスト欄の一時ファイルの置き場所。ドロップされると削除される
+    _dir: Option<tempfile::TempDir>,
+}
+
+/// 埋め込みエディタを起動する。失敗したらステータス行に理由を出す。
+fn start_embedded(
+    app: &mut App,
+    target: EditTarget,
+    file: EditedFile,
+    line: Option<usize>,
+) -> Option<EditedFile> {
+    let (program, args) = config::editor_command();
+    let mut args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    args.extend(config::editor_file_args(&program, &file.path, line));
+    // 正しい大きさは次の描画で決まり、そこで合わせる
+    match EmbeddedEditor::spawn(&program, &args, (80, 24)) {
+        Ok(editor) => {
+            app.embedded = Some(Embedded { target, editor });
+            app.status.clear();
+            Some(file)
+        }
+        Err(e) => {
+            app.status = cannot_launch(&program, &e);
+            None
+        }
+    }
+}
+
+/// 埋め込みエディタが終了したあと、編集したファイルを反映する。
+fn finish_embedded(app: &mut App, target: EditTarget, file: &EditedFile, browser: Option<&Path>) {
+    match target {
+        EditTarget::Config => apply_config(app, &file.path, browser),
+        EditTarget::Field(field) => {
+            apply_edited_file(app, field, &file.path);
+        }
+    }
+}
+
+/// 設定ファイルを読み直し、言語に依存する表示済みの文言も作り直す。
+fn apply_config(app: &mut App, path: &Path, browser: Option<&Path>) {
+    app.status = reload_config(app, path);
+    app.preview_unavailable = preview_unavailable(browser);
+}
+
+/// 編集した一時ファイルを欄に書き戻す。内容が変わったかを返す (読めなければ `None`)。
+fn apply_edited_file(app: &mut App, field: TextField, path: &Path) -> Option<bool> {
+    match std::fs::read_to_string(path) {
+        Ok(edited) => Some(app.apply_external_edit(field, &edited)),
+        Err(e) => {
+            app.status = tf!(
+                "Cannot read the edited file (not applied): {e}",
+                "編集したファイルを読めません (未反映): {e}"
+            );
+            None
+        }
+    }
+}
+
+/// 埋め込みエディタの出力を待つ。動いていなければ待ち続ける。
+async fn update_embedded(embedded: &mut Option<Embedded>) {
+    match embedded {
+        Some(e) => e.editor.update().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// TUI を一時的に抜けて設定ファイルをエディタで開き、閉じたら読み直す。
@@ -291,19 +364,10 @@ fn edit_config(
     path: &Path,
     browser: Option<&Path>,
 ) -> Result<()> {
-    if let Err(e) = config::prepare(path) {
-        app.status = tf!(
-            "Cannot prepare the config file: {e:#}",
-            "設定ファイルを用意できません: {e:#}"
-        );
-        return Ok(());
+    match run_editor(terminal, path, None)? {
+        Err(msg) => app.status = msg,
+        Ok(_) => apply_config(app, path, browser),
     }
-    app.status = match run_editor(terminal, path, None)? {
-        Err(msg) => msg,
-        Ok(_) => reload_config(app, path),
-    };
-    // 言語が変わったかもしれないので、表示済みの文言を作り直す
-    app.preview_unavailable = preview_unavailable(browser);
     Ok(())
 }
 
@@ -347,37 +411,20 @@ fn create_temp_edit_file(
     Ok((dir, path))
 }
 
-/// テキスト欄の内容を一時ファイルに書いてエディタで開き、閉じたら書き戻す (lazygit と同じ方式)。
+/// テキスト欄の一時ファイルを、TUI を一時的に抜けてエディタで開き、閉じたら書き戻す。
 fn edit_text(
     terminal: &mut DefaultTerminal,
     app: &mut App,
     field: TextField,
-    text: &str,
+    path: &Path,
     line: usize,
 ) -> Result<()> {
-    let (_dir, path) = match create_temp_edit_file(field, text) {
-        Ok(created) => created,
-        Err(e) => {
-            app.status = tf!(
-                "Cannot create a temporary file: {e}",
-                "一時ファイルを作れません: {e}"
-            );
-            return Ok(());
-        }
-    };
-    let result = run_editor(terminal, &path, Some(line))?;
-    let edited = std::fs::read_to_string(&path);
-    match (result, edited) {
-        (Err(msg), _) => app.status = msg,
-        (Ok(_), Err(e)) => {
-            app.status = tf!(
-                "Cannot read the edited file (not applied): {e}",
-                "編集したファイルを読めません (未反映): {e}"
-            )
-        }
-        (Ok(run), Ok(edited)) => {
-            let changed = app.apply_external_edit(field, &edited);
-            if should_hint_editor_wait(&run, changed) {
+    match run_editor(terminal, path, Some(line))? {
+        Err(msg) => app.status = msg,
+        Ok(run) => {
+            if let Some(changed) = apply_edited_file(app, field, path)
+                && should_hint_editor_wait(&run, changed)
+            {
                 app.status = tf!(
                     "{f}: no changes (GUI editors need --wait in $EDITOR)",
                     "{f}: 変更なし (GUI エディタは $EDITOR に --wait を付けてください)",
@@ -429,28 +476,26 @@ async fn run(
     let mut events = EventStream::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
 
-    let mut cursor_mode = None;
+    let mut cursor_style = None;
+    let mut embedded_file: Option<EditedFile> = None;
     loop {
-        // Command / Rename はバー、それ以外はブロックのカーソルにする
-        let insert_like = matches!(app.mode, Mode::Rename | Mode::Command);
-        if cursor_mode != Some(insert_like) {
-            let style = if insert_like {
-                SetCursorStyle::SteadyBar
-            } else {
-                SetCursorStyle::SteadyBlock
-            };
-            execute!(std::io::stdout(), style)?;
-            cursor_mode = Some(insert_like);
+        let style = wanted_cursor_style(app);
+        if cursor_style != Some(style) {
+            execute!(std::io::stdout(), set_cursor_style(style))?;
+            cursor_style = Some(style);
         }
         terminal.draw(|f| curl_tui::ui::draw(f, app))?;
+        if let (Some(e), Some(area)) = (&mut app.embedded, app.embed_area.get()) {
+            e.editor.resize(area.width, area.height);
+        }
         if let Some(browser) = &browser {
             let (cell_w, cell_h) = cell_size();
             start_preview(app, browser, cell_w, cell_h, &ptx);
             update_placement(app, image_size, cell_w, cell_h, &mut placed)?;
         }
 
-        let mut open_config = false;
-        let mut open_text = None;
+        // エディタで開くファイル (編集対象, ファイル, 開く行)
+        let mut opened = None;
         let action = tokio::select! {
             maybe = events.next() => {
                 let Some(event) = maybe else { break };
@@ -484,6 +529,7 @@ async fn run(
                 }
                 Action::None
             }
+            () = update_embedded(&mut app.embedded) => Action::None,
             _ = ticker.tick(), if app.is_busy() => {
                 app.tick();
                 Action::None
@@ -514,15 +560,53 @@ async fn run(
                 // 保存できなければ終了しない
                 Err(e) => app.status = tf!("Failed to save: {e:#}", "保存に失敗: {e:#}"),
             },
-            Action::EditConfig => open_config = true,
-            Action::EditText { field, text, line } => open_text = Some((field, text, line)),
+            Action::EditConfig => match config::prepare(config_path) {
+                Ok(()) => {
+                    let file = EditedFile {
+                        path: config_path.to_path_buf(),
+                        _dir: None,
+                    };
+                    opened = Some((EditTarget::Config, file, None));
+                }
+                Err(e) => {
+                    app.status = tf!(
+                        "Cannot prepare the config file: {e:#}",
+                        "設定ファイルを用意できません: {e:#}"
+                    )
+                }
+            },
+            Action::EditText { field, text, line } => match create_temp_edit_file(field, &text) {
+                Ok((dir, path)) => {
+                    let file = EditedFile {
+                        path,
+                        _dir: Some(dir),
+                    };
+                    opened = Some((EditTarget::Field(field), file, Some(line)));
+                }
+                Err(e) => {
+                    app.status = tf!(
+                        "Cannot create a temporary file: {e}",
+                        "一時ファイルを作れません: {e}"
+                    )
+                }
+            },
             Action::Copy(text) => {
                 if let Err(e) = clipboard::copy(&text, &mut std::io::stdout()) {
                     app.status = tf!("Failed to copy: {e}", "コピーに失敗: {e}");
                 }
             }
         }
-        if open_config || open_text.is_some() {
+        if let Some(e) = app.embedded.take_if(|e| e.editor.exited())
+            && let Some(file) = embedded_file.take()
+        {
+            finish_embedded(app, e.target, &file, browser.as_deref());
+        }
+        let Some((target, file, line)) = opened else {
+            continue;
+        };
+        if embed::supports(&config::editor_command().0) {
+            embedded_file = start_embedded(app, target, file, line);
+        } else {
             // 入力の読み取りを止めてからエディタに端末を渡す (止めないとキー入力を奪い合う)
             drop(events);
             if placed.take().is_some() {
@@ -530,19 +614,43 @@ async fn run(
                 out.write_all(kitty::hide().as_bytes())?;
                 out.flush()?;
             }
-            let edited = if open_config {
-                edit_config(terminal, app, config_path, browser.as_deref())
-            } else if let Some((field, text, line)) = open_text {
-                edit_text(terminal, app, field, &text, line)
-            } else {
-                Ok(())
+            let edited = match target {
+                EditTarget::Config => edit_config(terminal, app, &file.path, browser.as_deref()),
+                EditTarget::Field(field) => {
+                    edit_text(terminal, app, field, &file.path, line.unwrap_or(1))
+                }
             };
             events = EventStream::new();
-            cursor_mode = None;
+            cursor_style = None;
             edited?;
         }
     }
     Ok(())
+}
+
+/// 埋め込みエディタの画面が求める形にする。それ以外では Command / Rename はバー、
+/// ほかはブロックにする。
+fn wanted_cursor_style(app: &App) -> vt100::CursorStyle {
+    match &app.embedded {
+        Some(e) => e.editor.screen().cursor_style(),
+        None if matches!(app.mode, Mode::Rename | Mode::Command) => {
+            vt100::CursorStyle::SteadyVerticalBar
+        }
+        None => vt100::CursorStyle::SteadyBlock,
+    }
+}
+
+fn set_cursor_style(style: vt100::CursorStyle) -> SetCursorStyle {
+    use vt100::CursorStyle as S;
+    match style {
+        S::Default => SetCursorStyle::DefaultUserShape,
+        S::BlinkBlock => SetCursorStyle::BlinkingBlock,
+        S::SteadyBlock => SetCursorStyle::SteadyBlock,
+        S::BlinkUnderline => SetCursorStyle::BlinkingUnderScore,
+        S::SteadyUnderline => SetCursorStyle::SteadyUnderScore,
+        S::BlinkVerticalBar => SetCursorStyle::BlinkingBar,
+        S::SteadyVerticalBar => SetCursorStyle::SteadyBar,
+    }
 }
 
 /// 1 セルのピクセルサイズ。端末が教えてくれない場合は一般的な値を仮定する。

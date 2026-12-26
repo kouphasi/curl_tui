@@ -9,8 +9,8 @@ use ratatui::{
 };
 
 use crate::app::{
-    App, EditorRegion, Focus, Mode, PREVIEW_ZOOM_DEFAULT, PreviewState, Regions, RequestTab,
-    ResponseState, ResponseTab, SPINNER, Selection,
+    App, EditTarget, EditorRegion, Focus, Mode, PREVIEW_ZOOM_DEFAULT, PreviewState, Regions,
+    RequestTab, ResponseState, ResponseTab, SPINNER, Selection, TextField,
 };
 use crate::editor::TextEditor;
 use crate::model::{HttpMethod, format_size};
@@ -53,8 +53,20 @@ fn block<'a>(app: &App, focus: Focus, title: impl Into<Line<'a>>) -> Block<'a> {
         .title(title)
 }
 
+/// エディタを埋め込んでいる間の URL ペインの高さ (枠を含む)。
+const EMBED_URL_HEIGHT: u16 = 10;
+
+fn embed_target(app: &App) -> Option<EditTarget> {
+    app.embedded.as_ref().map(|e| e.target)
+}
+
+fn editing(app: &App, field: TextField) -> bool {
+    embed_target(app) == Some(EditTarget::Field(field))
+}
+
 pub fn draw(frame: &mut Frame, app: &App) {
     app.preview_area.set(None);
+    app.embed_area.set(None);
     *app.regions.borrow_mut() = Regions::default();
     let [header, main, footer] = Layout::vertical([
         Constraint::Length(1),
@@ -66,7 +78,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     draw_header(frame, app, header);
     draw_footer(frame, app, footer);
 
-    if app.zoomed {
+    let config_area = if app.zoomed {
         // 全画面表示: フォーカス中のペインだけを描く
         match app.focus {
             Focus::Collection => draw_collection(frame, app, main),
@@ -74,13 +86,20 @@ pub fn draw(frame: &mut Frame, app: &App) {
             Focus::Request => draw_request(frame, app, main),
             Focus::Response => draw_response(frame, app, main),
         }
+        main
     } else {
         let [sidebar, content] =
             Layout::horizontal([Constraint::Length(28), Constraint::Min(20)]).areas(main);
         draw_collection(frame, app, sidebar);
 
+        // URL 欄は 1 行しかないので、エディタを埋め込む間だけ広げる
+        let url_height = if editing(app, TextField::Url) {
+            EMBED_URL_HEIGHT.min(content.height / 2).max(3)
+        } else {
+            3
+        };
         let [url_row, request, response] = Layout::vertical([
-            Constraint::Length(3),
+            Constraint::Length(url_height),
             Constraint::Percentage(40),
             Constraint::Min(5),
         ])
@@ -88,6 +107,10 @@ pub fn draw(frame: &mut Frame, app: &App) {
         draw_url(frame, app, url_row);
         draw_request(frame, app, request);
         draw_response(frame, app, response);
+        content
+    };
+    if embed_target(app) == Some(EditTarget::Config) {
+        draw_config_editor(frame, app, config_area);
     }
 
     match app.mode {
@@ -103,6 +126,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
 fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     let mode = match app.mode {
+        _ if app.embedded.is_some() => Span::raw(" EDIT ").black().on_green(),
         Mode::Normal => Span::raw(" NORMAL ").black().on_blue(),
         Mode::Visual if app.visual.linewise => Span::raw(" V-LINE ").black().on_light_magenta(),
         Mode::Visual => Span::raw(" VISUAL ").black().on_light_magenta(),
@@ -139,6 +163,26 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             Layout::horizontal([Constraint::Length(1), Constraint::Min(1)]).areas(area);
         frame.render_widget(Paragraph::new(":"), colon);
         draw_input(frame, &app.command, Block::new(), input);
+        return;
+    }
+    if app.embedded.is_some() {
+        let mut hints = vec![
+            (":wq", t!("Apply and close", "反映して閉じる")),
+            (":q!", t!("Discard and close", "破棄して閉じる")),
+        ];
+        hints.push((
+            "Shift+Esc",
+            if app.zoomed {
+                t!("Unzoom", "全画面解除")
+            } else {
+                t!("Zoom", "全画面")
+            },
+        ));
+        let spans: Vec<Span> = hints
+            .into_iter()
+            .flat_map(|(k, desc)| hint_spans(k, desc))
+            .collect();
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
         return;
     }
     let editor_focused = editor_focused(app);
@@ -215,11 +259,17 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     ];
     for (k, en, ja) in hints.iter().chain(common.iter()) {
         let desc = t!(en, ja);
-        // 背景色に依存せず、どのテーマでも読みやすいよう前景色のみで強調する
-        spans.push(Span::raw(format!(" {k}")).fg(Color::Cyan).bold());
-        spans.push(Span::raw(format!(" {desc}  ")).fg(Color::Gray));
+        spans.extend(hint_spans(k, desc));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn hint_spans(key: &str, desc: &str) -> [Span<'static>; 2] {
+    // 背景色に依存せず、どのテーマでも読みやすいよう前景色のみで強調する
+    [
+        Span::raw(format!(" {key}")).fg(Color::Cyan).bold(),
+        Span::raw(format!(" {desc}  ")).fg(Color::Gray),
+    ]
 }
 
 /// フォーカス中のペインが編集可能なテキスト欄か。
@@ -233,7 +283,7 @@ fn editor_focused(app: &App) -> bool {
 
 /// 読み取り専用ビューにカーソルを表示するか (Normal / Visual で表示する)。
 fn show_cursor(app: &App, focus: Focus) -> bool {
-    app.focus == focus && matches!(app.mode, Mode::Normal | Mode::Visual)
+    app.embedded.is_none() && app.focus == focus && matches!(app.mode, Mode::Normal | Mode::Visual)
 }
 
 /// `focus` のペインで選択中の範囲 (Visual モード)。
@@ -290,14 +340,14 @@ fn draw_url(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(method, method_area);
 
     let title = format!(" [2] URL  [{}] ", app.collection[app.selected].name);
-    let _ = draw_field(
-        frame,
-        &app.url,
-        block(app, Focus::Url, title),
-        url_area,
-        0,
-        "https://...",
-    );
+    let blk = block(app, Focus::Url, title);
+    if editing(app, TextField::Url) {
+        let inner = blk.inner(url_area);
+        frame.render_widget(blk, url_area);
+        draw_embedded(frame, app, inner);
+    } else {
+        let _ = draw_field(frame, &app.url, blk, url_area, 0, "https://...");
+    }
     app.regions.borrow_mut().url = area;
 }
 
@@ -321,6 +371,16 @@ fn draw_request(frame: &mut Frame, app: &App, area: Rect) {
     app.field_height.set(body_area.height);
 
     let editor = match app.request_tab {
+        _ if matches!(
+            embed_target(app),
+            Some(EditTarget::Field(
+                TextField::Params | TextField::Headers | TextField::Body
+            ))
+        ) =>
+        {
+            draw_embedded(frame, app, body_area);
+            None
+        }
         RequestTab::Params => {
             let scroll = draw_field(
                 frame,
@@ -457,6 +517,74 @@ fn draw_field(
     }
     frame.render_widget(Paragraph::new(lines), inner);
     top as u16
+}
+
+/// 設定ファイルの編集画面。Collection 以外のペインに重ねて表示する。
+fn draw_config_editor(frame: &mut Frame, app: &App, area: Rect) {
+    let blk = Block::bordered()
+        .border_type(BorderType::Thick)
+        .border_style(Style::new().fg(Color::Yellow))
+        .title(t!(" Config ", " 設定ファイル "));
+    let inner = blk.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(blk, area);
+    draw_embedded(frame, app, inner);
+    // 画像は文字より手前に描かれるため、重ねている間は隠す
+    app.preview_area.set(None);
+}
+
+/// 埋め込みエディタの画面を `area` に写す。
+fn draw_embedded(frame: &mut Frame, app: &App, area: Rect) {
+    app.embed_area.set(Some(area));
+    let Some(embedded) = &app.embedded else {
+        return;
+    };
+    let screen = embedded.editor.screen();
+    let (rows, cols) = screen.size();
+    let (rows, cols) = (rows.get(), cols.get());
+    let buf = frame.buffer_mut();
+    for row in 0..rows.min(area.height) {
+        for col in 0..cols.min(area.width) {
+            let Some(cell) = screen.cell(row, col) else {
+                continue;
+            };
+            let target = &mut buf[(area.x + col, area.y + row)];
+            target.set_style(cell_style(cell));
+            // 全角文字の右半分は空のまま、右端で切れる全角文字は描かない
+            let cut = cell.is_wide() && col + 1 >= area.width;
+            if cell.has_contents() && !cut {
+                target.set_symbol(cell.contents());
+            }
+        }
+    }
+    let (row, col) = screen.cursor_position();
+    if !screen.hide_cursor() && area.width > 0 && row < area.height {
+        // 行末で折り返しを待っている間、カーソルは画面の 1 つ右にある
+        frame.set_cursor_position((area.x + col.min(area.width - 1), area.y + row));
+    }
+}
+
+fn cell_style(cell: &vt100::Cell) -> Style {
+    let color = |c| match c {
+        vt100::Color::Default => Color::Reset,
+        vt100::Color::Idx(i) => Color::Indexed(i),
+        vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
+    };
+    let mut style = Style::new()
+        .fg(color(cell.fgcolor()))
+        .bg(color(cell.bgcolor()));
+    for (on, modifier) in [
+        (cell.bold(), Modifier::BOLD),
+        (cell.dim(), Modifier::DIM),
+        (cell.italic(), Modifier::ITALIC),
+        (cell.underline(), Modifier::UNDERLINED),
+        (cell.inverse(), Modifier::REVERSED),
+    ] {
+        if on {
+            style = style.add_modifier(modifier);
+        }
+    }
+    style
 }
 
 /// 1 行の入力欄 (`:` コマンドライン / リクエスト名の変更) を描画し、カーソルを置く。
