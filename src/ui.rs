@@ -4,7 +4,7 @@ use ratatui::{
     Frame,
     layout::{Constraint, Flex, Layout, Rect},
     style::{Color, Modifier, Style, Stylize},
-    text::{Line, Span, Text},
+    text::{Line, Span},
     widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap},
 };
 
@@ -38,10 +38,10 @@ fn status_color(status: u16) -> Color {
 
 fn block<'a>(app: &App, focus: Focus, title: impl Into<Line<'a>>) -> Block<'a> {
     let focused = app.focus == focus;
-    let color = match (focused, app.mode) {
-        (true, Mode::Editing) => Color::Green,
-        (true, _) => Color::Yellow,
-        _ => Color::DarkGray,
+    let color = if focused {
+        Color::Yellow
+    } else {
+        Color::DarkGray
     };
     Block::bordered()
         .border_type(if focused {
@@ -104,7 +104,6 @@ pub fn draw(frame: &mut Frame, app: &App) {
 fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     let mode = match app.mode {
         Mode::Normal => Span::raw(" NORMAL ").black().on_blue(),
-        Mode::Editing => Span::raw(" INSERT ").black().on_green(),
         Mode::Visual if app.visual.linewise => Span::raw(" V-LINE ").black().on_light_magenta(),
         Mode::Visual => Span::raw(" VISUAL ").black().on_light_magenta(),
         Mode::Command => Span::raw(" COMMAND ").black().on_yellow(),
@@ -139,16 +138,11 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         let [colon, input] =
             Layout::horizontal([Constraint::Length(1), Constraint::Min(1)]).areas(area);
         frame.render_widget(Paragraph::new(":"), colon);
-        let _ = draw_editor(frame, &app.command, Block::new(), input, true, None, "");
+        draw_input(frame, &app.command, Block::new(), input);
         return;
     }
     let editor_focused = editor_focused(app);
     let hints: &[(&str, &str, &str)] = match (app.mode, app.focus) {
-        (Mode::Editing, _) => &[
-            ("Esc", "Normal", "Normal へ"),
-            ("Ctrl+W", "Del word", "単語削除"),
-            ("Ctrl+R", "Send", "送信"),
-        ],
         (Mode::Visual, _) => &[
             ("hjkl/w/b/e", "Extend", "範囲"),
             ("y", "Copy", "コピー"),
@@ -168,15 +162,15 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             (":w", "Save", "保存"),
         ],
         (_, Focus::Url) => &[
-            ("i/a/A", "Insert", "挿入"),
-            ("Ctrl+G", "$EDITOR", "$EDITOR"),
+            ("i/Enter", "$EDITOR", "$EDITOR で編集"),
+            ("y", "Copy", "コピー"),
             ("m/M", "Method", "メソッド"),
             ("Ctrl+R", "Send", "送信"),
         ],
         (_, Focus::Request) if editor_focused => &[
-            ("i/a/o", "Insert", "挿入"),
-            ("Ctrl+G", "$EDITOR", "$EDITOR"),
-            ("dd/x/p/u", "Edit", "編集"),
+            ("i/Enter", "$EDITOR", "$EDITOR で編集"),
+            ("y", "Copy", "コピー"),
+            ("j/k", "Scroll", "スクロール"),
             ("Tab/S-Tab", "Tabs", "タブ"),
             ("Ctrl+R", "Send", "送信"),
         ],
@@ -206,7 +200,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     };
     let mut spans = Vec::new();
     let common = [
-        ("Ctrl+HJKL", "Panes", "ペイン移動"),
+        ("1-4/Ctrl+HJKL", "Panes", "ペイン移動"),
         (
             "Shift+Esc",
             if app.zoomed { "Unzoom" } else { "Zoom" },
@@ -237,9 +231,9 @@ fn editor_focused(app: &App) -> bool {
     }
 }
 
-/// テキスト欄にカーソルを表示するか (Normal / Insert / Visual で表示する)。
+/// 読み取り専用ビューにカーソルを表示するか (Normal / Visual で表示する)。
 fn show_cursor(app: &App, focus: Focus) -> bool {
-    app.focus == focus && matches!(app.mode, Mode::Normal | Mode::Editing | Mode::Visual)
+    app.focus == focus && matches!(app.mode, Mode::Normal | Mode::Visual)
 }
 
 /// `focus` のペインで選択中の範囲 (Visual モード)。
@@ -268,7 +262,7 @@ fn draw_collection(frame: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
     let list = List::new(items)
-        .block(block(app, Focus::Collection, " Collection "))
+        .block(block(app, Focus::Collection, " [1] Collection "))
         .highlight_style(
             Style::new()
                 .bg(Color::DarkGray)
@@ -295,20 +289,16 @@ fn draw_url(frame: &mut Frame, app: &App, area: Rect) {
     .block(block(app, Focus::Url, " Method "));
     frame.render_widget(method, method_area);
 
-    let editing = show_cursor(app, Focus::Url);
-    let title = format!(" URL  [{}] ", app.collection[app.selected].name);
-    let region = draw_editor(
+    let title = format!(" [2] URL  [{}] ", app.collection[app.selected].name);
+    let _ = draw_field(
         frame,
         &app.url,
         block(app, Focus::Url, title),
         url_area,
-        editing,
-        selection(app, Focus::Url),
+        0,
         "https://...",
     );
-    let mut regions = app.regions.borrow_mut();
-    regions.url = area;
-    regions.url_editor = Some(region);
+    app.regions.borrow_mut().url = area;
 }
 
 fn draw_request(frame: &mut Frame, app: &App, area: Rect) {
@@ -321,56 +311,65 @@ fn draw_request(frame: &mut Frame, app: &App, area: Rect) {
         .select(app.request_tab.index())
         .highlight_style(Style::new().fg(Color::Yellow).bold().underlined())
         .divider("│");
-    let blk = block(app, Focus::Request, " Request ");
+    let blk = block(app, Focus::Request, " [3] Request ");
     let inner = blk.inner(area);
     frame.render_widget(blk, area);
     let [tab_area, body_area] =
         Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
     frame.render_widget(tabs, tab_area);
+    app.field_width.set(body_area.width);
+    app.field_height.set(body_area.height);
 
-    let editing = show_cursor(app, Focus::Request);
-    let sel = selection(app, Focus::Request);
     let editor = match app.request_tab {
-        RequestTab::Params => Some(draw_editor(
-            frame,
-            &app.params,
-            Block::new(),
-            body_area,
-            editing,
-            sel,
-            t!(
-                "key=value  (one per line / # to disable)",
-                "key=value  (1 行 1 件 / # で無効化)"
-            ),
-        )),
-        RequestTab::Headers => Some(draw_editor(
-            frame,
-            &app.headers,
-            Block::new(),
-            body_area,
-            editing,
-            sel,
-            t!(
-                "Header-Name: value  (one per line / # to disable)",
-                "Header-Name: value  (1 行 1 件 / # で無効化)"
-            ),
-        )),
-        RequestTab::Body => Some(draw_editor(
-            frame,
-            &app.body,
-            Block::new(),
-            body_area,
-            editing,
-            sel,
-            t!("Request body", "リクエストボディ"),
-        )),
+        RequestTab::Params => {
+            let scroll = draw_field(
+                frame,
+                &app.params,
+                Block::new(),
+                body_area,
+                app.field_scroll.get(),
+                t!(
+                    "key=value  (one per line / # to disable)",
+                    "key=value  (1 行 1 件 / # で無効化)"
+                ),
+            );
+            app.field_scroll.set(scroll);
+            None
+        }
+        RequestTab::Headers => {
+            let scroll = draw_field(
+                frame,
+                &app.headers,
+                Block::new(),
+                body_area,
+                app.field_scroll.get(),
+                t!(
+                    "Header-Name: value  (one per line / # to disable)",
+                    "Header-Name: value  (1 行 1 件 / # で無効化)"
+                ),
+            );
+            app.field_scroll.set(scroll);
+            None
+        }
+        RequestTab::Body => {
+            let scroll = draw_field(
+                frame,
+                &app.body,
+                Block::new(),
+                body_area,
+                app.field_scroll.get(),
+                t!("Request body", "リクエストボディ"),
+            );
+            app.field_scroll.set(scroll);
+            None
+        }
         RequestTab::Curl => Some(draw_view(
             frame,
             &app.curl_view,
             body_area,
             app.curl_scroll,
-            editing,
-            sel,
+            show_cursor(app, Focus::Request),
+            selection(app, Focus::Request),
             ViewStyle::Plain(Style::new().fg(Color::Cyan)),
         )),
     };
@@ -401,60 +400,75 @@ fn tab_rects(area: Rect, widths: &[usize]) -> Vec<Rect> {
         .collect()
 }
 
-/// エディタを描画し、編集中ならカーソルを置く。カーソルが見えるようにスクロールする。
-/// 描画した領域とスクロール量を返す。
-#[must_use]
-fn draw_editor(
+/// テキスト欄 (URL / Params / Headers / Body) を折り返して描画する。
+/// カーソルは表示せず、縦スクロール位置 (`scroll_y`, 折り返し後の行数) で表示範囲を決める。
+/// 実際に描画したスクロール位置 (範囲内に丸めた値) を返す。
+fn draw_field(
     frame: &mut Frame,
     editor: &TextEditor,
     blk: Block,
     area: Rect,
-    editing: bool,
-    selection: Option<Selection>,
+    scroll_y: u16,
     placeholder: &str,
-) -> EditorRegion {
+) -> u16 {
     let inner = blk.inner(area);
-    let (row, _) = editor.cursor();
-    let col = editor.cursor_display_col();
-    let scroll_y = (row + 1).saturating_sub(inner.height as usize) as u16;
-    let scroll_x = (col + 1).saturating_sub(inner.width as usize) as u16;
-
-    let text: Text = if editor.is_empty() && !editing {
-        Text::from(
-            Span::raw(placeholder.to_string())
-                .fg(Color::DarkGray)
-                .italic(),
-        )
-    } else {
-        Text::from(
-            editor
-                .lines()
-                .iter()
-                .enumerate()
-                .map(|(row, l)| match &selection {
-                    Some(sel) if sel.start.0 <= row && row <= sel.end.0 => {
-                        styled_line(l.chars().enumerate(), row, Some(sel), |_| Style::new())
-                    }
-                    _ => Line::from(l.as_str()),
-                })
-                .collect::<Vec<_>>(),
-        )
-    };
-    frame.render_widget(
-        Paragraph::new(text).block(blk).scroll((scroll_y, scroll_x)),
-        area,
-    );
-
-    if editing && inner.width > 0 && inner.height > 0 {
-        let x = inner.x + (col as u16).saturating_sub(scroll_x);
-        let y = inner.y + (row as u16).saturating_sub(scroll_y);
-        frame.set_cursor_position((x, y));
+    frame.render_widget(blk, area);
+    let (width, height) = (inner.width as usize, inner.height as usize);
+    if width == 0 || height == 0 {
+        return scroll_y;
     }
-    EditorRegion {
-        area: inner,
-        scroll_x,
-        scroll_y,
-        wrap: false,
+    if editor.is_empty() {
+        frame.render_widget(
+            Paragraph::new(
+                Span::raw(placeholder.to_string())
+                    .fg(Color::DarkGray)
+                    .italic(),
+            )
+            .wrap(Wrap { trim: false }),
+            inner,
+        );
+        return 0;
+    }
+    let total = editor.visual_rows(width);
+    let max_scroll = total.saturating_sub(height).min(u16::MAX as usize);
+    let top = (scroll_y as usize).min(max_scroll);
+
+    let mut lines = Vec::new();
+    let mut vrow = 0;
+    for (row, line) in editor.lines().iter().enumerate() {
+        if vrow >= top + height {
+            break;
+        }
+        let rows = editor.wrapped_rows(row, width);
+        if vrow + rows <= top {
+            vrow += rows;
+            continue;
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let starts = editor.wrap_starts(row, width);
+        for (i, start) in starts.iter().enumerate() {
+            if vrow >= top && vrow < top + height {
+                let end = starts.get(i + 1).copied().unwrap_or(chars.len());
+                let segment: String = chars[*start..end].iter().collect();
+                lines.push(Line::from(segment));
+            }
+            vrow += 1;
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+    top as u16
+}
+
+/// 1 行の入力欄 (`:` コマンドライン / リクエスト名の変更) を描画し、カーソルを置く。
+fn draw_input(frame: &mut Frame, editor: &TextEditor, blk: Block, area: Rect) {
+    let inner = blk.inner(area);
+    let col = editor.cursor_display_col();
+    let scroll_x = (col + 1).saturating_sub(inner.width as usize) as u16;
+    let line = editor.lines().first().map(String::as_str).unwrap_or("");
+    frame.render_widget(Paragraph::new(line).block(blk).scroll((0, scroll_x)), area);
+    if inner.width > 0 && inner.height > 0 {
+        let x = inner.x + (col as u16).saturating_sub(scroll_x);
+        frame.set_cursor_position((x, inner.y));
     }
 }
 
@@ -567,14 +581,13 @@ fn draw_view(
     }
     EditorRegion {
         area,
-        scroll_x: 0,
         scroll_y: top.min(u16::MAX as usize) as u16,
         wrap: true,
     }
 }
 
 fn draw_response(frame: &mut Frame, app: &App, area: Rect) {
-    let mut title = vec![Span::raw(" Response ")];
+    let mut title = vec![Span::raw(" [4] Response ")];
     if let ResponseState::Done(r) = &app.response {
         title.push(
             Span::raw(format!(" {} {} ", r.status, r.status_text))
@@ -721,6 +734,12 @@ fn draw_help(frame: &mut Frame) {
     // (キー, キー (日本語。同じなら空), 英語の説明, 日本語の説明)
     let rows: &[(&str, &str, &str, &str)] = &[
         (
+            "1 / 2 / 3 / 4",
+            "",
+            "Jump to pane (Collection / URL / Request / Response)",
+            "ペインへ移動 (Collection / URL / Request / Response)",
+        ),
+        (
             "Ctrl+H/J/K/L",
             "",
             "Move between panes (left / down / up / right)",
@@ -763,58 +782,34 @@ fn draw_help(frame: &mut Frame) {
             "タブ切り替え (Request / Response)",
         ),
         (
-            "h j k l w b e",
+            "i / Enter / Ctrl+G",
             "",
-            "Move the cursor (text fields)",
-            "カーソル移動 (テキスト欄)",
+            "Edit the text field in $EDITOR (also :edit)",
+            "テキスト欄を $EDITOR で編集 (:edit も可)",
         ),
         (
-            "0 ^ $ gg G",
+            "y",
             "",
-            "Line start / first char / line end / top / bottom",
-            "行頭 / 行頭の文字 / 行末 / 先頭 / 末尾",
+            "(Text field) Copy the whole field to the clipboard",
+            "(テキスト欄) 欄の全文をクリップボードにコピー",
         ),
         (
-            "i a I A o O",
+            "j/k / Ctrl+D/U / G",
             "",
-            "Enter Insert mode (Esc for Normal)",
-            "Insert モードへ (Esc で Normal)",
+            "(Text field / Response) Scroll",
+            "(テキスト欄 / Response) スクロール",
         ),
         (
-            "x X r s S D C",
+            "hjkl wbe 0 ^ $ gg G",
             "",
-            "Delete char / replace / delete to line end, etc.",
-            "文字削除 / 置換 / 行末まで削除 など",
+            "(cURL / Response) Move the cursor",
+            "(cURL / Response) カーソル移動",
         ),
         (
-            "d c y + motion",
-            "d c y + 移動",
-            "dw, cw, d$, dd, cc, yy, etc.",
-            "dw, cw, d$, dd, cc, yy など",
-        ),
-        (
-            "v / V → y",
-            "",
-            "Select and copy (also in cURL / Response)",
-            "選択してクリップボードにコピー (cURL / Response でも可)",
-        ),
-        (
-            "p / P / u",
-            "",
-            "Paste after / paste before / undo",
-            "貼り付け / 前に貼り付け / 元に戻す",
-        ),
-        (
-            "Ctrl+G / :edit",
-            "",
-            "Edit the text field in $EDITOR (e.g. nvim); applied when it closes",
-            "テキスト欄を $EDITOR (nvim など) で編集。閉じると反映",
-        ),
-        (
-            "Ctrl+D/U/F/B",
-            "",
-            "Page through the response",
-            "レスポンスのページ送り",
+            "v / V → y, y+motion",
+            "v / V → y, y+移動",
+            "(cURL / Response) Select and copy to the clipboard",
+            "(cURL / Response) 選択してクリップボードにコピー",
         ),
         (
             "Preview (Response)",
@@ -835,40 +830,22 @@ fn draw_help(frame: &mut Frame) {
             "(Collection) 新規 / 削除 / ヤンク / 貼付 / 名前変更",
         ),
         (
-            "Tab",
+            "Ctrl+W / A/E/K/U",
             "",
-            "(Insert) Insert 2 spaces (multi-line fields)",
-            "(Insert) 半角スペース 2 つを挿入 (複数行欄)",
-        ),
-        (
-            "Ctrl+W / Ctrl+H",
-            "",
-            "(Insert) Delete word / delete char",
-            "(Insert) 単語削除 / 1 文字削除",
-        ),
-        (
-            "Ctrl+A/E/K/U",
-            "",
-            "(Insert) Line start / end / kill to end / clear",
-            "(Insert) 行頭 / 行末 / 行末まで削除 / 全消去",
+            "(: command / Rename) Line editing",
+            "(: コマンド / 名前変更) 1 行の入力編集",
         ),
         (
             "Click / Wheel",
             "クリック / ホイール",
-            "Select pane, request, tab, cursor / scroll",
-            "ペイン・リクエスト・タブ・カーソル位置の選択 / スクロール",
+            "Select pane, request, tab / scroll",
+            "ペイン・リクエスト・タブの選択 / スクロール",
         ),
         (
             ":config",
             "",
             "Open the config file (keys above are defaults)",
             "キーバインドの設定ファイルを開く (上は既定のキー)",
-        ),
-        (
-            ":vimrc",
-            "",
-            "Open the vimrc file (Vim-style mappings such as imap jj <Esc>)",
-            "vimrc (imap jj <Esc> のような Vim 形式のマッピング) を開く",
         ),
         ("q / Ctrl+C", "", "Quit", "終了"),
     ];
@@ -915,7 +892,7 @@ fn draw_rename(frame: &mut Frame, app: &App) {
         .border_type(BorderType::Thick)
         .border_style(Style::new().fg(Color::Magenta))
         .title(t!(" Request name ", " リクエスト名 "));
-    let _ = draw_editor(frame, &app.rename, blk, area, true, None, "");
+    draw_input(frame, &app.rename, blk, area);
 }
 
 #[cfg(test)]
@@ -952,16 +929,18 @@ mod tests {
         let screen = render(&app);
         for s in [
             "curl_tui",
-            "Collection",
+            "[1] Collection",
             "Users",
             "Method",
+            "[2] URL",
             "GET",
             "https://api.example.com/users",
+            "[3] Request",
             "Params",
             "Headers",
             "Body",
             "cURL",
-            "Response",
+            "[4] Response",
         ] {
             assert!(screen.contains(s), "missing {s:?}\n{screen}");
         }
@@ -1037,32 +1016,13 @@ mod tests {
     }
 
     #[test]
-    fn cursor_is_placed_in_focused_text_field() {
-        let mut app = App::new(vec![]);
-        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
-        // Normal モードでも URL 欄の最後の文字にカーソルが置かれる
-        terminal.draw(|f| draw(f, &app)).unwrap();
-        let pos = terminal.get_cursor_position().unwrap();
-        // サイドバー(28) + メソッド(11) + 枠(1) + URL 文字数 - 1
-        let base = 28 + 11 + 1 + "https://httpbin.org/get".len();
-        assert_eq!(pos.x as usize, base - 1);
-        assert_eq!(pos.y, 2);
-        // A で行末に挿入
-        app.handle_key(crossterm::event::KeyEvent::from(
-            crossterm::event::KeyCode::Char('A'),
-        ));
-        terminal.draw(|f| draw(f, &app)).unwrap();
-        assert_eq!(terminal.get_cursor_position().unwrap().x as usize, base);
-    }
-
-    #[test]
     fn renders_command_line_and_pending_keys() {
         let mut app = App::new(vec![]);
         app.handle_key(crossterm::event::KeyEvent::from(
-            crossterm::event::KeyCode::Char('d'),
+            crossterm::event::KeyCode::Char('g'),
         ));
         let screen = render(&app);
-        assert!(screen.lines().next().unwrap().trim_end().ends_with('d'));
+        assert!(screen.lines().next().unwrap().trim_end().ends_with('g'));
         app.handle_key(crossterm::event::KeyEvent::from(
             crossterm::event::KeyCode::Esc,
         ));
@@ -1202,56 +1162,39 @@ mod tests {
     }
 
     #[test]
-    fn click_places_cursor_in_text_fields() {
-        let mut app = two_requests();
-        let (x, y) = find(&render(&app), "one.example");
-        click(&mut app, x, y);
-        assert_eq!(app.focus, Focus::Url);
-        assert_eq!(app.url.cursor(), (0, "http://".len()));
-        // 行末より右は最後の文字に丸める (Normal モード)
-        click(&mut app, x + 60, y);
-        assert_eq!(app.url.cursor(), (0, "http://one.example/path".len() - 1));
-
-        app.request_tab = RequestTab::Body;
-        let (x, y) = find(&render(&app), "line1");
-        click(&mut app, x + 2, y);
-        assert_eq!(app.focus, Focus::Request);
-        assert_eq!(app.body.cursor(), (1, 2));
-        // 最終行より下は最終行に丸める
-        click(&mut app, x, y + 4);
-        assert_eq!(app.body.cursor(), (2, 0));
-    }
-
-    #[test]
-    fn click_handles_wide_chars_and_insert_mode() {
+    fn click_focuses_text_fields_and_wheel_scrolls_body() {
+        use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+        let lines: Vec<String> = (0..30).map(|i| format!("line{i}")).collect();
         let mut app = App::new(vec![Request {
-            url: "http://a".into(),
-            body: "あいう".into(),
+            name: "Long".into(),
+            url: "http://one.example/path".into(),
+            body: lines.join("\n"),
             ..Default::default()
         }]);
         app.request_tab = RequestTab::Body;
-        app.focus = Focus::Request;
-        let region = {
-            render(&app);
-            app.regions.borrow().request_editor.unwrap()
-        };
-        // 全角 2 文字目の右半分をクリック
-        click(&mut app, region.area.x + 3, region.area.y);
-        assert_eq!(app.body.cursor(), (0, 1));
-
-        // Insert 中に同じ欄をクリックすると Insert のまま (行末の 1 つ先にも置ける)
-        app.handle_key(crossterm::event::KeyEvent::from(
-            crossterm::event::KeyCode::Char('i'),
-        ));
-        render(&app);
-        click(&mut app, region.area.x + 20, region.area.y);
-        assert_eq!(app.mode, Mode::Editing);
-        assert_eq!(app.body.cursor(), (0, 3));
-        // 別のペインをクリックすると Normal に戻る
-        let (x, y) = find(&render(&app), "http://a");
+        let screen = render(&app);
+        let (x, y) = find(&screen, "line1");
         click(&mut app, x, y);
-        assert_eq!(app.mode, Mode::Normal);
-        assert_eq!(app.focus, Focus::Url);
+        assert_eq!(app.focus, Focus::Request);
+        // テキスト欄のクリックはペインを選ぶだけでカーソルは動かさない
+        assert_eq!(app.body.cursor(), (0, 0));
+
+        // Request 欄の上でホイールすると field_scroll が動く
+        app.focus = Focus::Url;
+        let area = app.regions.borrow().request;
+        let wheel = |kind| MouseEvent {
+            kind,
+            column: area.x + 2,
+            row: area.y + 3,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_mouse(wheel(MouseEventKind::ScrollDown));
+        assert_eq!(app.field_scroll.get(), 3);
+        let scrolled = render(&app);
+        assert!(!scrolled.contains("line0"));
+        assert!(scrolled.contains("line3"));
+        app.handle_mouse(wheel(MouseEventKind::ScrollUp));
+        assert_eq!(app.field_scroll.get(), 0);
     }
 
     #[test]
@@ -1361,5 +1304,93 @@ mod tests {
         assert_eq!(app.focus, Focus::Request);
         let (row, col) = app.curl_view.cursor();
         assert_eq!(app.curl_view.lines()[row].chars().nth(col), Some('h'));
+    }
+
+    fn render_size(app: &App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            let mut x = 0;
+            while x < buf.area.width {
+                let sym = buf[(x, y)].symbol();
+                out.push_str(sym);
+                x += unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn field_wraps_long_lines_and_scrolls_by_visual_rows() {
+        let long_body = format!("{{\"data\":\"{}\",\"tail_marker\":true}}", "a".repeat(100));
+        let mut app = App::new(vec![Request {
+            url: "http://example.com".into(),
+            body: long_body,
+            ..Default::default()
+        }]);
+        app.focus = Focus::Request;
+        app.request_tab = RequestTab::Body;
+        // 幅 60・高さ 25 (Request 本文幅 30・高さ 6) でも 1 行の長い JSON が折り返されて末尾まで見える
+        let screen = render_size(&app, 60, 25);
+        assert!(screen.contains("{\"data\":\"a"), "{screen}");
+        assert!(screen.contains(":true}"), "{screen}");
+
+        // 折り返し後の行数が表示高さを超える場合は G で末尾までスクロールできる
+        let very_long = format!("HEAD_{}_TAIL", "x".repeat(600));
+        app.apply_external_edit(crate::app::TextField::Body, &very_long);
+        let top_screen = render_size(&app, 60, 20);
+        assert!(top_screen.contains("HEAD_"), "{top_screen}");
+        assert!(!top_screen.contains("_TAIL"), "{top_screen}");
+
+        app.handle_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Char('G'),
+        ));
+        assert!(app.field_scroll.get() > 0);
+        let bottom_screen = render_size(&app, 60, 20);
+        assert!(!bottom_screen.contains("HEAD_"), "{bottom_screen}");
+        assert!(bottom_screen.contains("_TAIL"), "{bottom_screen}");
+    }
+
+    #[test]
+    fn field_scroll_clamps_when_viewport_grows() {
+        let lines: Vec<String> = (1..=30).map(|i| format!("row-{i:02}")).collect();
+        let mut app = App::new(vec![Request {
+            url: "http://example.com".into(),
+            body: lines.join("\n"),
+            ..Default::default()
+        }]);
+        app.focus = Focus::Request;
+        app.request_tab = RequestTab::Body;
+
+        // 狭い画面で G を押して末尾までスクロールする
+        render_size(&app, 80, 25);
+        let small_h = app.field_height.get();
+        assert!(small_h < 15, "small_h={small_h}");
+        app.handle_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Char('G'),
+        ));
+        assert_eq!(app.field_scroll.get(), 30 - small_h);
+
+        // 中くらいの高さに広げると余白が出ないように丸められ、直後の k も 1 行ずつ戻る
+        render_size(&app, 80, 50);
+        let mid_h = app.field_height.get();
+        assert!(mid_h > small_h && mid_h < 30, "mid_h={mid_h}");
+        assert_eq!(app.field_scroll.get(), 30 - mid_h);
+        app.handle_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Char('k'),
+        ));
+        assert_eq!(app.field_scroll.get(), 30 - mid_h - 1);
+
+        // 全行が収まる高さまで広げると field_scroll は 0 に丸められ、先頭から末尾まで表示される
+        app.handle_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Char('G'),
+        ));
+        let large = render_size(&app, 80, 90);
+        assert_eq!(app.field_scroll.get(), 0);
+        assert!(large.contains("row-01"), "{large}");
+        assert!(large.contains("row-30"), "{large}");
     }
 }

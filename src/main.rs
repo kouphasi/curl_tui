@@ -1,7 +1,8 @@
 use std::{
+    ffi::OsString,
     io::Write,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -23,7 +24,7 @@ use curl_tui::{
     app::{Action, App, Mode, PreviewState, ResponseState, TextField},
     clipboard, collection, config, http, i18n, kitty,
     model::Response,
-    preview, t, tf, vimrc,
+    preview, t, tf,
 };
 
 #[tokio::main]
@@ -35,7 +36,6 @@ async fn main() -> Result<()> {
     }
     // 表示言語は設定ファイルで決まるので、何かを表示する前に読む
     let config_path = config::default_path();
-    let vimrc_path = vimrc::default_path();
     let loaded = load_config(&config_path);
     let path = match std::env::args().nth(1).as_deref() {
         Some("-h" | "--help") => {
@@ -62,14 +62,6 @@ async fn main() -> Result<()> {
                     p = config_path.display()
                 )
             );
-            println!(
-                "{}",
-                tf!(
-                    "vimrc (Vim-style mappings): {p} (edit with :vimrc)",
-                    "vimrc (Vim 形式のマッピング): {p} (:vimrc で編集)",
-                    p = vimrc_path.display()
-                )
-            );
             return Ok(());
         }
         Some(p) => PathBuf::from(p),
@@ -84,20 +76,14 @@ async fn main() -> Result<()> {
         app.set_preview_zoom(zoom);
         app.status.clear();
     }
-    let vimrc_error = vimrc::load(&vimrc_path)
-        .map(|vimrc| app.set_vimrc(vimrc))
-        .err();
     match loaded {
         Ok(config) => {
             app.set_keymap(config.keymap);
-            if let Some(e) = vimrc_error {
-                app.status = tf!(
-                    "vimrc error (starting without mappings): {e:#}",
-                    "vimrc のエラー (マッピングなしで起動): {e:#}"
-                )
+            let legacy_vimrc = legacy_vimrc_path(&config_path);
+            if let Some(notice) = startup_notice(&config.deprecated, legacy_vimrc.as_deref()) {
+                app.status = notice;
             }
         }
-        // config.jsonc のエラーがあれば、vimrc のエラーよりそちらを表示する
         // 設定が壊れていても既定のキーで起動する
         Err(e) => {
             app.status = tf!(
@@ -118,11 +104,7 @@ async fn main() -> Result<()> {
         hook(info);
     }));
     enable_extras(enhanced())?;
-    let files = ConfigFiles {
-        config: config_path,
-        vimrc: vimrc_path,
-    };
-    let result = run(&mut terminal, &mut app, &path, &files, browser).await;
+    let result = run(&mut terminal, &mut app, &path, &config_path, browser).await;
     if app.preview_unavailable.is_none() {
         let mut out = std::io::stdout();
         let _ = out.write_all(kitty::free().as_bytes());
@@ -190,19 +172,39 @@ fn disable_extras(enhanced: bool) {
     );
 }
 
-/// 設定ファイルの場所。
-struct ConfigFiles {
-    /// config.jsonc (表示言語と "keymap")
-    config: PathBuf,
-    /// vimrc (Vim 形式のマッピング)
-    vimrc: PathBuf,
+/// 廃止された vimrc ファイルが残っていれば、その場所を返す (ファイル自体には触らない)。
+fn legacy_vimrc_path(config_path: &Path) -> Option<PathBuf> {
+    legacy_vimrc_path_with(config_path, std::env::var_os("CURL_TUI_VIMRC"))
 }
 
-/// エディタで開く設定ファイル。
-#[derive(Debug, Clone, Copy)]
-enum EditTarget {
-    Config,
-    Vimrc,
+fn legacy_vimrc_path_with(config_path: &Path, env_vimrc: Option<OsString>) -> Option<PathBuf> {
+    let path = match env_vimrc.filter(|v| !v.is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => config_path.with_file_name("vimrc"),
+    };
+    path.exists().then_some(path)
+}
+
+/// 起動時にステータス行へ出す廃止関連の案内。
+fn startup_notice(deprecated: &[String], legacy_vimrc: Option<&Path>) -> Option<String> {
+    match (deprecated.is_empty(), legacy_vimrc) {
+        (true, None) => None,
+        (false, None) => Some(tf!(
+            "Config warning: skipped removed names ({names}; edit with :config)",
+            "設定の警告: 廃止された名前を読み飛ばしました ({names}。:config で修正できます)",
+            names = deprecated.join(", ")
+        )),
+        (true, Some(vimrc)) => Some(tf!(
+            "vimrc has been removed; use config.jsonc (:config) instead ({p})",
+            "vimrc は廃止されました。config.jsonc (:config) を使ってください ({p})",
+            p = vimrc.display()
+        )),
+        (false, Some(_)) => Some(tf!(
+            "Config warning: skipped removed names ({names}); vimrc was also removed (:config)",
+            "設定の警告: 廃止された名前を読み飛ばしました ({names}) / vimrc も廃止されました (:config)",
+            names = deprecated.join(", ")
+        )),
+    }
 }
 
 /// config.jsonc を読み直して反映する。戻り値はステータス行に出す文言。
@@ -211,11 +213,19 @@ fn reload_config(app: &mut App, path: &Path) -> String {
         Ok(config) => {
             let count = config.keymap.user_count();
             app.set_keymap(config.keymap);
-            tf!(
-                "Config applied ({count} key bindings): {p}",
-                "設定を反映しました (キーバインド {count} 件): {p}",
-                p = path.display()
-            )
+            if config.deprecated.is_empty() {
+                tf!(
+                    "Config applied ({count} key bindings): {p}",
+                    "設定を反映しました (キーバインド {count} 件): {p}",
+                    p = path.display()
+                )
+            } else {
+                tf!(
+                    "Config applied ({count} key bindings; skipped removed: {names})",
+                    "設定を反映しました (キーバインド {count} 件、廃止のため読み飛ばし: {names})",
+                    names = config.deprecated.join(", ")
+                )
+            }
         }
         Err(e) => tf!(
             "Config error (not applied): {e:#}",
@@ -224,23 +234,21 @@ fn reload_config(app: &mut App, path: &Path) -> String {
     }
 }
 
-/// vimrc を読み直して反映する。戻り値はステータス行に出す文言。
-fn reload_vimrc(app: &mut App, path: &Path) -> String {
-    match vimrc::load(path) {
-        Ok(vimrc) => {
-            let count = vimrc.maps.len();
-            app.set_vimrc(vimrc);
-            tf!(
-                "vimrc applied ({count} mappings): {p}",
-                "vimrc を反映しました (マッピング {count} 件): {p}",
-                p = path.display()
-            )
-        }
-        Err(e) => tf!(
-            "vimrc error (not applied): {e:#}",
-            "vimrc のエラー (未反映): {e:#}"
-        ),
-    }
+/// エディタがこの時間より早く終了して内容も変わっていなければ、`--wait` 不足の案内を出す。
+const QUICK_EDITOR_EXIT: Duration = Duration::from_secs(2);
+
+struct EditorRun {
+    elapsed: Duration,
+    has_wait_flag: bool,
+}
+
+fn has_wait_flag(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| matches!(a.as_str(), "--wait" | "-w" | "-W"))
+}
+
+fn should_hint_editor_wait(run: &EditorRun, changed: bool) -> bool {
+    !changed && !run.has_wait_flag && run.elapsed < QUICK_EDITOR_EXIT
 }
 
 /// TUI を一時的に抜けて `path` をエディタ ($VISUAL / $EDITOR) で開き、閉じるまで待つ。
@@ -250,38 +258,40 @@ fn run_editor(
     terminal: &mut DefaultTerminal,
     path: &Path,
     line: Option<usize>,
-) -> Result<Result<(), String>> {
+) -> Result<Result<EditorRun, String>> {
     disable_extras(enhanced());
     ratatui::restore();
     let (program, args) = config::editor_command();
+    let start = Instant::now();
     let edited = std::process::Command::new(&program)
         .args(&args)
         .args(config::editor_file_args(&program, path, line))
         .status();
+    let elapsed = start.elapsed();
     // 端末を作り直して全体を描き直す (Terminal::clear はカーソル位置の問い合わせで失敗しうる)
     *terminal = ratatui::init();
     enable_extras(enhanced())?;
-    Ok(edited.map(|_| ()).map_err(|e| {
-        tf!(
-            "Cannot launch the editor `{program}` (check $EDITOR): {e}",
-            "エディタ `{program}` を起動できません ($EDITOR を確認してください): {e}"
-        )
-    }))
+    Ok(edited
+        .map(|_| EditorRun {
+            elapsed,
+            has_wait_flag: has_wait_flag(&args),
+        })
+        .map_err(|e| {
+            tf!(
+                "Cannot launch the editor `{program}` (check $EDITOR): {e}",
+                "エディタ `{program}` を起動できません ($EDITOR を確認してください): {e}"
+            )
+        }))
 }
 
 /// TUI を一時的に抜けて設定ファイルをエディタで開き、閉じたら読み直す。
 fn edit_config(
     terminal: &mut DefaultTerminal,
     app: &mut App,
-    target: EditTarget,
-    files: &ConfigFiles,
+    path: &Path,
     browser: Option<&Path>,
 ) -> Result<()> {
-    let (path, prepared) = match target {
-        EditTarget::Config => (&files.config, config::prepare(&files.config)),
-        EditTarget::Vimrc => (&files.vimrc, vimrc::prepare(&files.vimrc)),
-    };
-    if let Err(e) = prepared {
+    if let Err(e) = config::prepare(path) {
         app.status = tf!(
             "Cannot prepare the config file: {e:#}",
             "設定ファイルを用意できません: {e:#}"
@@ -290,14 +300,51 @@ fn edit_config(
     }
     app.status = match run_editor(terminal, path, None)? {
         Err(msg) => msg,
-        Ok(()) => match target {
-            EditTarget::Config => reload_config(app, path),
-            EditTarget::Vimrc => reload_vimrc(app, path),
-        },
+        Ok(_) => reload_config(app, path),
     };
     // 言語が変わったかもしれないので、表示済みの文言を作り直す
     app.preview_unavailable = preview_unavailable(browser);
     Ok(())
+}
+
+/// 外部エディタに渡す一時ファイルを、他ユーザーから読めない一時ディレクトリ (0700) の
+/// 中に権限 0600 で作成して内容を書き込む。戻り値の `TempDir` がドロップされると
+/// ディレクトリごと (エディタのバックアップやスワップも含めて) 削除される。
+fn create_temp_edit_file(
+    field: TextField,
+    text: &str,
+) -> std::io::Result<(tempfile::TempDir, PathBuf)> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("curl_tui-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.tempdir()?;
+    let path = dir.path().join(format!(
+        "{}.{}",
+        field.name().to_ascii_lowercase(),
+        temp_extension(field, text)
+    ));
+    // 多くのエディタは最終行に改行を付けるので、こちらも付けて渡す (戻すときに 1 つ取る)
+    let content = if text.is_empty() {
+        String::new()
+    } else {
+        format!("{text}\n")
+    };
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path)?;
+    file.write_all(content.as_bytes())?;
+    // Windows や rename 保存するエディタのためにハンドルを閉じてから渡す
+    drop(file);
+    Ok((dir, path))
 }
 
 /// テキスト欄の内容を一時ファイルに書いてエディタで開き、閉じたら書き戻す (lazygit と同じ方式)。
@@ -308,37 +355,36 @@ fn edit_text(
     text: &str,
     line: usize,
 ) -> Result<()> {
-    let path = std::env::temp_dir().join(format!(
-        "curl_tui-{}-{}.{}",
-        std::process::id(),
-        field.name().to_ascii_lowercase(),
-        temp_extension(field, text)
-    ));
-    // 多くのエディタは最終行に改行を付けるので、こちらも付けて渡す (戻すときに 1 つ取る)
-    let content = if text.is_empty() {
-        String::new()
-    } else {
-        format!("{text}\n")
+    let (_dir, path) = match create_temp_edit_file(field, text) {
+        Ok(created) => created,
+        Err(e) => {
+            app.status = tf!(
+                "Cannot create a temporary file: {e}",
+                "一時ファイルを作れません: {e}"
+            );
+            return Ok(());
+        }
     };
-    if let Err(e) = std::fs::write(&path, content) {
-        app.status = tf!(
-            "Cannot create a temporary file: {e}",
-            "一時ファイルを作れません: {e}"
-        );
-        return Ok(());
-    }
     let result = run_editor(terminal, &path, Some(line))?;
     let edited = std::fs::read_to_string(&path);
-    let _ = std::fs::remove_file(&path);
     match (result, edited) {
         (Err(msg), _) => app.status = msg,
-        (Ok(()), Err(e)) => {
+        (Ok(_), Err(e)) => {
             app.status = tf!(
                 "Cannot read the edited file (not applied): {e}",
                 "編集したファイルを読めません (未反映): {e}"
             )
         }
-        (Ok(()), Ok(edited)) => app.apply_external_edit(field, &edited),
+        (Ok(run), Ok(edited)) => {
+            let changed = app.apply_external_edit(field, &edited);
+            if should_hint_editor_wait(&run, changed) {
+                app.status = tf!(
+                    "{f}: no changes (GUI editors need --wait in $EDITOR)",
+                    "{f}: 変更なし (GUI エディタは $EDITOR に --wait を付けてください)",
+                    f = field.name()
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -371,7 +417,7 @@ async fn run(
     terminal: &mut DefaultTerminal,
     app: &mut App,
     path: &Path,
-    files: &ConfigFiles,
+    config_path: &Path,
     browser: Option<PathBuf>,
 ) -> Result<()> {
     let client = http::build_client(Duration::from_secs(30))?;
@@ -384,9 +430,9 @@ async fn run(
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
 
     let mut cursor_mode = None;
-    'main: loop {
-        // Vim と同じく Normal はブロック、Insert 系はバーのカーソルにする
-        let insert_like = matches!(app.mode, Mode::Editing | Mode::Rename | Mode::Command);
+    loop {
+        // Command / Rename はバー、それ以外はブロックのカーソルにする
+        let insert_like = matches!(app.mode, Mode::Rename | Mode::Command);
         if cursor_mode != Some(insert_like) {
             let style = if insert_like {
                 SetCursorStyle::SteadyBar
@@ -403,11 +449,9 @@ async fn run(
             update_placement(app, image_size, cell_w, cell_h, &mut placed)?;
         }
 
-        let mut open_config = None;
+        let mut open_config = false;
         let mut open_text = None;
-        // "vimrc" のマッピングの続きのキーを待っているなら、その期限
-        let deadline = app.key_deadline();
-        let mut action = tokio::select! {
+        let action = tokio::select! {
             maybe = events.next() => {
                 let Some(event) = maybe else { break };
                 let event = event?;
@@ -417,7 +461,6 @@ async fn run(
                 }
                 app.handle_event(event)
             }
-            _ = sleep_until(deadline), if deadline.is_some() => app.key_timeout(),
             Some(res) = rx.recv() => {
                 app.set_response(res);
                 Action::None
@@ -446,48 +489,40 @@ async fn run(
                 Action::None
             }
         };
-        // マッピングで 1 度に複数のキーが入ると、Action が複数出ることがある
-        loop {
-            match action {
-                Action::None => {}
-                Action::Quit => break 'main,
-                Action::Send(req) => {
-                    let client = client.clone();
-                    let tx = tx.clone();
-                    // 送信は別タスクで行い UI をブロックしない
-                    tokio::spawn(async move {
-                        let res = http::send(&client, &req)
-                            .await
-                            .map_err(|e| format!("{e:#}"));
-                        let _ = tx.send(res);
-                    });
-                }
-                Action::Save(reqs) => {
-                    app.status = match collection::save(path, &reqs) {
-                        Ok(()) => tf!("Saved: {p}", "保存しました: {p}", p = path.display()),
-                        Err(e) => tf!("Failed to save: {e:#}", "保存に失敗: {e:#}"),
-                    };
-                }
-                Action::SaveAndQuit(reqs) => match collection::save(path, &reqs) {
-                    Ok(()) => break 'main,
-                    // 保存できなければ終了しない
-                    Err(e) => app.status = tf!("Failed to save: {e:#}", "保存に失敗: {e:#}"),
-                },
-                Action::EditConfig => open_config = Some(EditTarget::Config),
-                Action::EditVimrc => open_config = Some(EditTarget::Vimrc),
-                Action::EditText { field, text, line } => open_text = Some((field, text, line)),
-                Action::Copy(text) => {
-                    if let Err(e) = clipboard::copy(&text, &mut std::io::stdout()) {
-                        app.status = tf!("Failed to copy: {e}", "コピーに失敗: {e}");
-                    }
+        match action {
+            Action::None => {}
+            Action::Quit => break,
+            Action::Send(req) => {
+                let client = client.clone();
+                let tx = tx.clone();
+                // 送信は別タスクで行い UI をブロックしない
+                tokio::spawn(async move {
+                    let res = http::send(&client, &req)
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(res);
+                });
+            }
+            Action::Save(reqs) => {
+                app.status = match collection::save(path, &reqs) {
+                    Ok(()) => tf!("Saved: {p}", "保存しました: {p}", p = path.display()),
+                    Err(e) => tf!("Failed to save: {e:#}", "保存に失敗: {e:#}"),
+                };
+            }
+            Action::SaveAndQuit(reqs) => match collection::save(path, &reqs) {
+                Ok(()) => break,
+                // 保存できなければ終了しない
+                Err(e) => app.status = tf!("Failed to save: {e:#}", "保存に失敗: {e:#}"),
+            },
+            Action::EditConfig => open_config = true,
+            Action::EditText { field, text, line } => open_text = Some((field, text, line)),
+            Action::Copy(text) => {
+                if let Err(e) = clipboard::copy(&text, &mut std::io::stdout()) {
+                    app.status = tf!("Failed to copy: {e}", "コピーに失敗: {e}");
                 }
             }
-            if !app.has_queued_keys() {
-                break;
-            }
-            action = app.resume_keys();
         }
-        if open_config.is_some() || open_text.is_some() {
+        if open_config || open_text.is_some() {
             // 入力の読み取りを止めてからエディタに端末を渡す (止めないとキー入力を奪い合う)
             drop(events);
             if placed.take().is_some() {
@@ -495,10 +530,12 @@ async fn run(
                 out.write_all(kitty::hide().as_bytes())?;
                 out.flush()?;
             }
-            let edited = match (open_config, open_text) {
-                (Some(target), _) => edit_config(terminal, app, target, files, browser.as_deref()),
-                (None, Some((field, text, line))) => edit_text(terminal, app, field, &text, line),
-                (None, None) => Ok(()),
+            let edited = if open_config {
+                edit_config(terminal, app, config_path, browser.as_deref())
+            } else if let Some((field, text, line)) = open_text {
+                edit_text(terminal, app, field, &text, line)
+            } else {
+                Ok(())
             };
             events = EventStream::new();
             cursor_mode = None;
@@ -506,13 +543,6 @@ async fn run(
         }
     }
     Ok(())
-}
-
-/// `deadline` まで待つ (None なら呼ばれない。select! の条件で除外する)。
-async fn sleep_until(deadline: Option<std::time::Instant>) {
-    if let Some(deadline) = deadline {
-        tokio::time::sleep_until(deadline.into()).await;
-    }
 }
 
 /// 1 セルのピクセルサイズ。端末が教えてくれない場合は一般的な値を仮定する。
@@ -612,4 +642,104 @@ fn update_placement(
     out.flush()?;
     *placed = want;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temp_edit_file_is_private_unpredictable_and_cleaned_up() {
+        let (dir1, path1) = create_temp_edit_file(TextField::Body, "{\"secret\":1}").unwrap();
+        let (dir2, path2) = create_temp_edit_file(TextField::Body, "{\"secret\":1}").unwrap();
+        assert_ne!(dir1.path(), dir2.path());
+        assert_ne!(path1, path2);
+        assert_eq!(path1.extension().and_then(|s| s.to_str()), Some("json"));
+        assert_eq!(std::fs::read_to_string(&path1).unwrap(), "{\"secret\":1}\n");
+
+        let (_dir_empty, path_empty) = create_temp_edit_file(TextField::Headers, "").unwrap();
+        assert_eq!(path_empty.extension().and_then(|s| s.to_str()), Some("txt"));
+        assert_eq!(std::fs::read_to_string(&path_empty).unwrap(), "");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(dir1.path()).unwrap().permissions().mode() & 0o777;
+            let file_mode = std::fs::metadata(&path1).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        let dir1_path = dir1.path().to_path_buf();
+        drop(dir1);
+        assert!(!path1.exists());
+        assert!(!dir1_path.exists());
+    }
+
+    #[test]
+    fn legacy_vimrc_detection_finds_existing_file_without_touching_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.jsonc");
+        assert_eq!(legacy_vimrc_path_with(&config_path, None), None);
+
+        let vimrc_path = dir.path().join("vimrc");
+        std::fs::write(&vimrc_path, "noremap 0 $\n").unwrap();
+        assert_eq!(
+            legacy_vimrc_path_with(&config_path, None),
+            Some(vimrc_path.clone())
+        );
+        // ファイル自体は変更・削除しない
+        assert_eq!(
+            std::fs::read_to_string(&vimrc_path).unwrap(),
+            "noremap 0 $\n"
+        );
+
+        // 環境変数で別パスが指定されている場合はそちらを見る
+        let custom = dir.path().join("custom_vimrc");
+        assert_eq!(
+            legacy_vimrc_path_with(&config_path, Some(custom.as_os_str().to_owned())),
+            None
+        );
+        std::fs::write(&custom, "nmap a b\n").unwrap();
+        assert_eq!(
+            legacy_vimrc_path_with(&config_path, Some(custom.as_os_str().to_owned())),
+            Some(custom)
+        );
+    }
+
+    #[test]
+    fn startup_notice_reports_deprecated_names_and_vimrc() {
+        assert_eq!(startup_notice(&[], None), None);
+        let names = vec!["Insert".to_string(), "app::OpenVimrc".to_string()];
+        let only_names = startup_notice(&names, None).unwrap();
+        assert!(only_names.contains("Insert") && only_names.contains("app::OpenVimrc"));
+        let only_vimrc = startup_notice(&[], Some(Path::new("/tmp/vimrc"))).unwrap();
+        assert!(only_vimrc.contains("/tmp/vimrc"));
+        let both = startup_notice(&names, Some(Path::new("/tmp/vimrc"))).unwrap();
+        assert!(both.contains("app::OpenVimrc") && both.contains("vimrc"));
+    }
+
+    #[test]
+    fn quick_editor_exit_without_changes_hints_wait_flag() {
+        let quick = EditorRun {
+            elapsed: Duration::from_millis(200),
+            has_wait_flag: false,
+        };
+        assert!(should_hint_editor_wait(&quick, false));
+        assert!(!should_hint_editor_wait(&quick, true));
+
+        let with_wait = EditorRun {
+            elapsed: Duration::from_millis(200),
+            has_wait_flag: has_wait_flag(&["--wait".into()]),
+        };
+        assert!(!should_hint_editor_wait(&with_wait, false));
+        assert!(has_wait_flag(&["-w".into()]));
+        assert!(has_wait_flag(&["-W".into()]));
+
+        let slow = EditorRun {
+            elapsed: QUICK_EDITOR_EXIT,
+            has_wait_flag: false,
+        };
+        assert!(!should_hint_editor_wait(&slow, false));
+    }
 }

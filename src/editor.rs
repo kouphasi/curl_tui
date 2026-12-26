@@ -4,23 +4,12 @@
 
 use unicode_width::UnicodeWidthStr;
 
-/// undo 用のスナップショット。
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Snapshot {
-    lines: Vec<String>,
-    row: usize,
-    col: usize,
-}
-
-const UNDO_LIMIT: usize = 100;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextEditor {
     lines: Vec<String>,
     row: usize,
     col: usize,
     multiline: bool,
-    undo_stack: Vec<Snapshot>,
 }
 
 /// Vim の単語境界判定に使う文字種。
@@ -47,7 +36,6 @@ impl TextEditor {
             row: 0,
             col: 0,
             multiline: false,
-            undo_stack: Vec::new(),
         };
         e.set_text(text);
         e
@@ -59,28 +47,13 @@ impl TextEditor {
             row: 0,
             col: 0,
             multiline: true,
-            undo_stack: Vec::new(),
         };
         e.set_text(text);
         e
     }
 
-    pub fn is_multiline(&self) -> bool {
-        self.multiline
-    }
-
-    /// テキスト全体を置き換え、カーソルを末尾に移動する。undo 履歴は破棄する。
+    /// テキスト全体を置き換え、カーソルを末尾に移動する。
     pub fn set_text(&mut self, text: &str) {
-        self.undo_stack.clear();
-        self.replace_text(text);
-    }
-
-    /// テキスト全体を置き換える。undo 履歴は残す (直前に `checkpoint` を呼ぶこと)。
-    pub fn replace_all(&mut self, text: &str) {
-        self.replace_text(text);
-    }
-
-    fn replace_text(&mut self, text: &str) {
         self.lines = if self.multiline {
             text.split('\n')
                 .map(|l| l.trim_end_matches('\r').to_string())
@@ -119,11 +92,7 @@ impl TextEditor {
     }
 
     pub fn insert_char(&mut self, c: char) {
-        if c == '\n' {
-            self.insert_newline();
-            return;
-        }
-        if c == '\r' {
+        if c == '\n' || c == '\r' {
             return;
         }
         let line = &mut self.lines[self.row];
@@ -134,31 +103,8 @@ impl TextEditor {
 
     pub fn insert_str(&mut self, s: &str) {
         for c in s.chars() {
-            if c == '\n' && !self.multiline {
-                continue;
-            }
             self.insert_char(c);
         }
-    }
-
-    pub fn insert_newline(&mut self) {
-        if !self.multiline {
-            return;
-        }
-        let line = &mut self.lines[self.row];
-        let idx = byte_index(line, self.col);
-        let rest = line.split_off(idx);
-        self.row += 1;
-        self.lines.insert(self.row, rest);
-        self.col = 0;
-    }
-
-    /// 複数行欄で半角スペース 2 つを挿入する。単一行欄では何もしない。
-    pub fn insert_tab(&mut self) {
-        if !self.multiline {
-            return;
-        }
-        self.insert_str("  ");
     }
 
     pub fn backspace(&mut self) {
@@ -234,9 +180,9 @@ impl TextEditor {
         line.truncate(idx);
     }
 
-    /// 全テキストを消去 (Ctrl+U)。undo 履歴は残す。
+    /// 全テキストを消去 (Ctrl+U)。
     pub fn clear(&mut self) {
-        self.replace_text("");
+        self.set_text("");
     }
 
     // ---- Vim 向けの操作 ----
@@ -255,52 +201,9 @@ impl TextEditor {
         self.col = col.min(self.line_len(self.row));
     }
 
-    /// 表示上の列 (全角文字は 2 カラム) に対応する文字単位の列。行末より右は行末に丸める。
-    pub fn col_at_display(&self, row: usize, display_col: usize) -> usize {
-        let mut width = 0;
-        for (i, c) in self.lines[row].chars().enumerate() {
-            width += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-            if display_col < width {
-                return i;
-            }
-        }
-        self.line_len(row)
-    }
-
     /// Normal モード用にカーソルを丸める (行末の 1 つ先には置かない)。
     pub fn clamp_normal(&mut self) {
         self.col = self.col.min(self.line_len(self.row).saturating_sub(1));
-    }
-
-    /// 現在の状態を undo 履歴に積む。変更操作の直前に呼ぶ。
-    pub fn checkpoint(&mut self) {
-        let snap = Snapshot {
-            lines: self.lines.clone(),
-            row: self.row,
-            col: self.col,
-        };
-        if self.undo_stack.last() == Some(&snap) {
-            return;
-        }
-        self.undo_stack.push(snap);
-        if self.undo_stack.len() > UNDO_LIMIT {
-            self.undo_stack.remove(0);
-        }
-    }
-
-    /// 直前の checkpoint に戻す。戻せたら true。
-    pub fn undo(&mut self) -> bool {
-        // 変更が無かった checkpoint は飛ばす
-        while let Some(snap) = self.undo_stack.pop() {
-            if snap.lines != self.lines {
-                self.lines = snap.lines;
-                self.row = snap.row;
-                self.col = snap.col;
-                self.clamp_normal();
-                return true;
-            }
-        }
-        false
     }
 
     /// 行内で左へ (行をまたがない)。
@@ -433,62 +336,12 @@ impl TextEditor {
         out
     }
 
-    /// [start, end) を削除し、カーソルを start に置く。削除した文字列を返す。
-    pub fn delete_range(&mut self, start: (usize, usize), end: (usize, usize)) -> String {
-        let removed = self.text_range(start, end);
-        let (sr, sc) = start;
-        let (er, ec) = end;
-        let er = er.min(self.lines.len() - 1);
-        let ec = ec.min(self.line_len(er));
-        let tail = self.lines[er][byte_index(&self.lines[er], ec)..].to_string();
-        let head_end = byte_index(&self.lines[sr], sc);
-        self.lines[sr].truncate(head_end);
-        self.lines[sr].push_str(&tail);
-        self.lines.drain(sr + 1..=er.max(sr));
-        self.row = sr;
-        self.col = sc;
-        removed
-    }
-
     /// first..=last 行の文字列 (改行区切り)。
     pub fn lines_text(&self, first: usize, last: usize) -> String {
         self.lines[first..=last].join("\n")
     }
 
-    /// first..=last 行を削除する。削除した文字列を返す。
-    pub fn delete_lines(&mut self, first: usize, last: usize) -> String {
-        let removed = self.lines_text(first, last);
-        self.lines.drain(first..=last);
-        if self.lines.is_empty() {
-            self.lines.push(String::new());
-        }
-        self.row = first.min(self.lines.len() - 1);
-        self.col = self.first_non_blank_col(self.row);
-        removed
-    }
-
-    /// row 行の後ろ (above なら前) に行を挿入し、先頭行にカーソルを置く。
-    pub fn insert_lines(&mut self, row: usize, above: bool, text: &str) {
-        if !self.multiline {
-            self.lines[0].push_str(&text.replace(['\n', '\r'], ""));
-            self.col = self.line_len(0).saturating_sub(1);
-            return;
-        }
-        let at = if above { row } else { row + 1 };
-        let new: Vec<String> = text.split('\n').map(str::to_string).collect();
-        self.lines.splice(at..at, new);
-        self.row = at;
-        self.col = self.first_non_blank_col(at);
-    }
-
-    /// 現在行の内容を空にする (`cc` / `S`)。
-    pub fn clear_line(&mut self) -> String {
-        let removed = std::mem::take(&mut self.lines[self.row]);
-        self.col = 0;
-        removed
-    }
-
-    /// 直前の単語を削除 (Insert モードの Ctrl+W)。
+    /// 直前の単語を削除 (コマンドライン・名前変更の Ctrl+W)。
     pub fn delete_word_before(&mut self) {
         if self.col == 0 {
             self.backspace();
@@ -505,8 +358,11 @@ impl TextEditor {
                 c -= 1;
             }
         }
-        let end = (self.row, self.col);
-        self.delete_range((self.row, c), end);
+        let line = &mut self.lines[self.row];
+        let start = byte_index(line, c);
+        let end = byte_index(line, self.col);
+        line.replace_range(start..end, "");
+        self.col = c;
     }
 
     fn clamp_col(&mut self) {
@@ -537,11 +393,17 @@ impl TextEditor {
             .sum()
     }
 
+    /// `(row, col)` が何番目の表示行か。
+    pub fn visual_row_at(&self, row: usize, col: usize, width: usize) -> usize {
+        let row = row.min(self.lines.len().saturating_sub(1));
+        let above: usize = (0..row).map(|r| self.wrapped_rows(r, width)).sum();
+        let starts = self.wrap_starts(row, width);
+        above + starts.iter().rposition(|s| *s <= col).unwrap_or(0)
+    }
+
     /// カーソルのある表示行 (先頭から数えた番号)。
     pub fn cursor_visual_row(&self, width: usize) -> usize {
-        let above: usize = (0..self.row).map(|row| self.wrapped_rows(row, width)).sum();
-        let starts = self.wrap_starts(self.row, width);
-        above + starts.iter().rposition(|s| *s <= self.col).unwrap_or(0)
+        self.visual_row_at(self.row, self.col, width)
     }
 
     /// カーソルの、折り返した表示行の中での表示列。
@@ -629,7 +491,6 @@ mod tests {
     fn single_line_strips_newlines() {
         let mut e = TextEditor::single_line("a\nb");
         assert_eq!(e.text(), "ab");
-        e.insert_newline();
         e.insert_str("c\nd");
         assert_eq!(e.text(), "abcd");
         assert_eq!(e.lines().len(), 1);
@@ -661,19 +522,6 @@ mod tests {
         e.move_home();
         e.delete();
         assert_eq!(e.text(), "の");
-    }
-
-    #[test]
-    fn multiline_newline_splits_and_backspace_joins() {
-        let mut e = TextEditor::multi_line("abcd");
-        e.move_left();
-        e.move_left();
-        e.insert_newline();
-        assert_eq!(e.lines(), &["ab".to_string(), "cd".to_string()]);
-        assert_eq!(e.cursor(), (1, 0));
-        e.backspace();
-        assert_eq!(e.text(), "abcd");
-        assert_eq!(e.cursor(), (0, 2));
     }
 
     #[test]
@@ -735,14 +583,6 @@ mod tests {
     }
 
     #[test]
-    fn paste_multiline_text() {
-        let mut e = TextEditor::multi_line("");
-        e.insert_str("{\r\n  \"a\": 1\r\n}");
-        assert_eq!(e.text(), "{\n  \"a\": 1\n}");
-        assert_eq!(e.cursor(), (2, 1));
-    }
-
-    #[test]
     fn word_motions() {
         let mut e = TextEditor::multi_line("foo.bar  baz\nqux");
         e.set_cursor(0, 0);
@@ -764,47 +604,6 @@ mod tests {
         assert_eq!(e.word_end_pos(), (0, 6));
         e.set_cursor(0, 6);
         assert_eq!(e.word_end_pos(), (0, 11));
-    }
-
-    #[test]
-    fn delete_range_across_lines() {
-        let mut e = TextEditor::multi_line("abc\ndef\nghi");
-        let removed = e.delete_range((0, 1), (2, 1));
-        assert_eq!(removed, "bc\ndef\ng");
-        assert_eq!(e.text(), "ahi");
-        assert_eq!(e.cursor(), (0, 1));
-    }
-
-    #[test]
-    fn delete_and_insert_lines() {
-        let mut e = TextEditor::multi_line("a\nb\nc");
-        assert_eq!(e.delete_lines(0, 1), "a\nb");
-        assert_eq!(e.text(), "c");
-        e.insert_lines(0, false, "x\ny");
-        assert_eq!(e.text(), "c\nx\ny");
-        assert_eq!(e.cursor(), (1, 0));
-        e.insert_lines(0, true, "z");
-        assert_eq!(e.text(), "z\nc\nx\ny");
-        e.delete_lines(0, 3);
-        assert!(e.is_empty());
-    }
-
-    #[test]
-    fn undo_restores_checkpoint() {
-        let mut e = TextEditor::multi_line("hello");
-        e.checkpoint();
-        e.insert_str(" world");
-        e.checkpoint();
-        e.clear();
-        assert!(e.undo());
-        assert_eq!(e.text(), "hello world");
-        assert!(e.undo());
-        assert_eq!(e.text(), "hello");
-        assert!(!e.undo());
-        // set_text は履歴を消す
-        e.checkpoint();
-        e.set_text("x");
-        assert!(!e.undo());
     }
 
     #[test]
@@ -847,19 +646,5 @@ mod tests {
         assert_eq!(e.pos_at_visual(4, 3, 4), (2, 3));
         // 最終行より下は最終行
         assert_eq!(e.pos_at_visual(99, 0, 4), (2, 2));
-    }
-
-    #[test]
-    fn insert_tab_indents_only_multiline() {
-        let mut single = TextEditor::single_line("abc");
-        single.insert_tab();
-        assert_eq!(single.text(), "abc");
-
-        let mut multi = TextEditor::multi_line("{}");
-        multi.set_cursor(0, 1);
-        multi.insert_newline();
-        multi.insert_tab();
-        assert_eq!(multi.text(), "{\n  }");
-        assert_eq!(multi.cursor(), (1, 2));
     }
 }

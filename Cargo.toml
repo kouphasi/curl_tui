@@ -1,6 +1,6 @@
 [package]
 name = "curl_tui"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 
 [dependencies]
@@ -14,8 +14,6 @@ ratatui = "0.30"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["full"] }
 unicode-width = "0.2"
-
-[dev-dependencies]
-tempfile = "3.27.0"

@@ -49,6 +49,8 @@ pub struct Config {
     /// 表示言語 (`"lang"`)。省略時は英語。
     pub lang: Lang,
     pub keymap: Keymap,
+    /// 廃止されたため読み飛ばしたコンテキスト名・コマンド名。
+    pub deprecated: Vec<String>,
 }
 
 /// 設定ファイルを読む。ファイルが無ければ既定の設定を返す。
@@ -99,8 +101,12 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
             bindings: s.bindings.into_iter().collect(),
         })
         .collect();
-    let keymap = Keymap::with_user(&sections).map_err(|e| anyhow!(e))?;
-    Ok(Config { lang, keymap })
+    let (keymap, deprecated) = Keymap::with_user_warnings(&sections).map_err(|e| anyhow!(e))?;
+    Ok(Config {
+        lang,
+        keymap,
+        deprecated,
+    })
 }
 
 /// コメント (`//` と `/* */`) と末尾カンマを空白に置き換えて、普通の JSON にする。
@@ -202,7 +208,7 @@ pub fn prepare(path: &Path) -> anyhow::Result<()> {
 }
 
 /// ファイルを読む。無ければ空文字列。
-pub(crate) fn read_or_empty(path: &Path) -> anyhow::Result<String> {
+fn read_or_empty(path: &Path) -> anyhow::Result<String> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
@@ -211,7 +217,7 @@ pub(crate) fn read_or_empty(path: &Path) -> anyhow::Result<String> {
 }
 
 /// 親ディレクトリが無ければ作ってから書き込む。
-pub(crate) fn write_creating_dirs(path: &Path, contents: &str) -> anyhow::Result<()> {
+fn write_creating_dirs(path: &Path, contents: &str) -> anyhow::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -259,7 +265,6 @@ pub fn template() -> String {
 // "lang" is the display language: "en" (English, default) or "ja" (Japanese).
 //
 // Key bindings in "keymap" are added on top of (and override) the defaults.
-// Vim-style mappings such as "imap jj <Esc>" go in the vimrc file next to this one (:vimrc).
 //   "context"  : where the bindings are active. Omit it to make them active everywhere
 //   "bindings" : {{ "key": "command name" }}. Use null to disable a key
 // When several bindings match the same key, the one written later wins.
@@ -277,10 +282,6 @@ pub fn template() -> String {
     //     "space w": "app::Save",       // Space then w saves
     //     "q": null                     // q no longer quits
     //   }}
-    // }},
-    // {{
-    //   "context": "Insert",
-    //   "bindings": {{ "j k": "vim::NormalMode" }}   // jk returns to Normal mode
     // }}
   ]
 }}
@@ -292,7 +293,6 @@ pub fn template() -> String {
 // "lang" は表示言語です: "en" (英語、既定) または "ja" (日本語)。
 //
 // "keymap" にキーバインドを書くと、既定のキーバインドに追加・上書きされます。
-// "imap jj <Esc>" のような Vim 形式のマッピングは、同じ場所の vimrc ファイルに書きます (:vimrc)。
 //   "context"  : そのバインドが有効になる環境。省略するとどこでも有効です
 //   "bindings" : {{ "キー": "コマンド名" }}。null を指定するとそのキーを無効にします
 // 同じキーが複数当てはまるときは、後に書いたものが優先されます。
@@ -310,10 +310,6 @@ pub fn template() -> String {
     //     "space w": "app::Save",       // Space → w で保存
     //     "q": null                     // q では終了しない
     //   }}
-    // }},
-    // {{
-    //   "context": "Insert",
-    //   "bindings": {{ "j k": "vim::NormalMode" }}   // jk で Normal モードへ
     // }}
   ]
 }}
@@ -374,8 +370,8 @@ pub fn reference() -> String {
         line(&format!("  {:<11}{}", ctx.name(), ctx.description()));
     }
     line(t!(
-        "  e.g. \"Normal && Collection\"  \"Insert && !Url\"  \"Normal && (Url || Request)\"",
-        "  例: \"Normal && Collection\"  \"Insert && !Url\"  \"Normal && (Url || Request)\""
+        "  e.g. \"Normal && Collection\"  \"Normal && Editor\"  \"Normal && (Url || Request)\"",
+        "  例: \"Normal && Collection\"  \"Normal && Editor\"  \"Normal && (Url || Request)\""
     ));
     line("");
     line(t!(
@@ -383,8 +379,8 @@ pub fn reference() -> String {
         "■ 既定のキーバインド (\"キー\": \"コマンド名\", // 動作)"
     ));
     line(t!(
-        "  After d / c / y (operators), keys bound to (motion) commands can be used.",
-        "  d / c / y (オペレータ) の後は、(モーション) のコマンドに割り当てたキーが使えます。"
+        "  After y (yank operator in cURL / Response), keys bound to (motion) commands can be used.",
+        "  y (cURL / Response のヤンクオペレータ) の後は、(モーション) のコマンドに割り当てたキーが使えます。"
     ));
     line("[");
     for (context, bindings) in DEFAULTS {
@@ -438,10 +434,6 @@ pub fn reference() -> String {
     line(t!(
         "  :w save  :q quit  :wq save and quit  :send send  :help help  :config open this file",
         "  :w 保存  :q 終了  :wq 保存して終了  :send 送信  :help ヘルプ  :config この設定を開く"
-    ));
-    line(t!(
-        "  :vimrc open the vimrc file (Vim-style mappings such as imap jj <Esc>)",
-        "  :vimrc vimrc ファイル (imap jj <Esc> のような Vim 形式のマッピング) を開く"
     ));
     lines.push(marker(REFERENCE_END).to_string());
     lines.join("\n")
@@ -632,6 +624,19 @@ mod tests {
         // 空 / コメントだけのファイルは既定のまま
         assert_eq!(parse("").unwrap().keymap.user_count(), 0);
         assert_eq!(parse("// nothing\n").unwrap().keymap.user_count(), 0);
+
+        // 廃止されたコンテキスト / コマンドは読み飛ばして残りの設定を有効にする
+        let cfg = parse(
+            r#"{
+  "keymap": [
+    { "context": "Insert", "bindings": { "tab": "editor::InsertTab" } },
+    { "context": "Normal", "bindings": { "f3": "app::OpenVimrc", "f2": "app::Save" } }
+  ]
+}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.deprecated, vec!["Insert", "app::OpenVimrc"]);
+        assert_eq!(cfg.keymap.user_count(), 1);
     }
 
     #[test]
