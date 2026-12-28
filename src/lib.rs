@@ -8,6 +8,7 @@ pub mod curl;
 pub mod editor;
 pub mod embed;
 pub mod http;
+pub mod http_file;
 pub mod i18n;
 pub mod keymap;
 pub mod kitty;

@@ -24,7 +24,7 @@ use curl_tui::{
     app::{Action, App, EditTarget, Embedded, Mode, PreviewState, ResponseState, TextField},
     clipboard, collection, config,
     embed::{self, EmbeddedEditor},
-    http, i18n, kitty,
+    http, http_file, i18n, kitty,
     model::Response,
     preview, t, tf,
 };
@@ -39,38 +39,22 @@ async fn main() -> Result<()> {
     // 表示言語は設定ファイルで決まるので、何かを表示する前に読む
     let config_path = config::default_path();
     let loaded = load_config(&config_path);
-    let path = match std::env::args().nth(1).as_deref() {
-        Some("-h" | "--help") => {
-            println!(
-                "{}",
-                t!(
-                    "Usage: curl_tui [collection-file.json]\n       curl_tui -v | --version   Show version\n       curl_tui -h | --help      Show this help",
-                    "使い方: curl_tui [コレクションファイル.json]\n        curl_tui -v | --version   バージョンを表示\n        curl_tui -h | --help      このヘルプを表示"
-                )
-            );
-            println!(
-                "{}",
-                tf!(
-                    "Default: {p}",
-                    "既定: {p}",
-                    p = collection::default_path().display()
-                )
-            );
-            println!(
-                "{}",
-                tf!(
-                    "Config file: {p} (edit with :config)",
-                    "設定ファイル: {p} (:config で編集)",
-                    p = config_path.display()
-                )
-            );
-            return Ok(());
-        }
-        Some(p) => PathBuf::from(p),
-        None => collection::default_path(),
-    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print_help(&config_path);
+        return Ok(());
+    }
+    let (collection_arg, imports) = http_file::split_args(&args)?;
+    let path = collection_arg.unwrap_or_else(collection::default_path);
+    // 取り込みに失敗したら TUI を開く前にエラーで終える
+    let mut imported = Vec::new();
+    for file in &imports {
+        imported.extend(http_file::load(file)?);
+    }
     let requests = collection::load(&path)?;
     let mut app = App::new(requests);
+    let imported_count = imported.len();
+    app.import_requests(imported);
     if let Some(zoom) = std::env::var("CURL_TUI_PREVIEW_ZOOM")
         .ok()
         .and_then(|v| v.trim().trim_end_matches('%').parse::<i32>().ok())
@@ -78,12 +62,15 @@ async fn main() -> Result<()> {
         app.set_preview_zoom(zoom);
         app.status.clear();
     }
+    let loaded_ok = loaded.is_ok();
+    let mut notice = None;
     match loaded {
         Ok(config) => {
             app.set_keymap(config.keymap);
             let legacy_vimrc = legacy_vimrc_path(&config_path);
-            if let Some(notice) = startup_notice(&config.deprecated, legacy_vimrc.as_deref()) {
-                app.status = notice;
+            notice = startup_notice(&config.deprecated, legacy_vimrc.as_deref());
+            if let Some(notice) = &notice {
+                app.status = notice.clone();
             }
         }
         // 設定が壊れていても既定のキーで起動する
@@ -92,6 +79,17 @@ async fn main() -> Result<()> {
                 "Config error (starting with the default keys): {e:#}",
                 "設定エラー (既定のキーで起動): {e:#}"
             )
+        }
+    }
+    // 設定のエラーが無ければ、取り込んだ件数を知らせる (廃止の案内があれば後ろに残す)
+    if imported_count > 0 && loaded_ok {
+        app.status = tf!(
+            "Imported {imported_count} request(s) from .http file(s) (:w to save to {p})",
+            "{imported_count} 件のリクエストを .http ファイルから取り込みました (:w で {p} に保存)",
+            p = path.display()
+        );
+        if let Some(notice) = notice {
+            app.status = format!("{} / {notice}", app.status);
         }
     }
     let browser = preview::find_browser();
@@ -115,6 +113,40 @@ async fn main() -> Result<()> {
     disable_extras(enhanced());
     ratatui::restore();
     result
+}
+
+/// `--help` の内容を表示する。
+fn print_help(config_path: &Path) {
+    println!(
+        "{}",
+        t!(
+            "Usage: curl_tui [collection-file.json] [file.http ...]\n       curl_tui -v | --version   Show version\n       curl_tui -h | --help      Show this help",
+            "使い方: curl_tui [コレクションファイル.json] [ファイル.http ...]\n        curl_tui -v | --version   バージョンを表示\n        curl_tui -h | --help      このヘルプを表示"
+        )
+    );
+    println!(
+        "{}",
+        tf!(
+            "Default: {p}",
+            "既定: {p}",
+            p = collection::default_path().display()
+        )
+    );
+    println!(
+        "{}",
+        tf!(
+            "Config file: {p} (edit with :config)",
+            "設定ファイル: {p} (:config で編集)",
+            p = config_path.display()
+        )
+    );
+    println!(
+        "{}",
+        t!(
+            "Files ending in .http / .rest are imported into the collection (VS Code REST Client / JetBrains HTTP Client format)",
+            ".http / .rest のファイルはコレクションに取り込みます (VS Code REST Client / JetBrains HTTP Client 形式)"
+        )
+    );
 }
 
 /// 設定ファイルを読み、表示言語を切り替えて設定を返す。キーマップなどに
