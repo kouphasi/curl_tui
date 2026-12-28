@@ -9,21 +9,19 @@ Rust で作った Postman 風の TUI HTTP クライアントです。
 ## 機能
 
 - メソッド切り替え (GET / POST / PUT / PATCH / DELETE / HEAD / OPTIONS)
-- URL・クエリパラメータ・ヘッダ・ボディの編集 (`#` で始まる行は無効化、URL 欄と Params 欄のクエリは双方向に自動同期)
-- 外部エディタでの編集 (`Ctrl+G` で選択中の欄を `$EDITOR` (nvim など) で開き、保存して閉じると反映。lazygit と同じ方式)
+- URL・クエリパラメータ・ヘッダ・ボディを `$EDITOR` で編集 (vi / vim / nvim はペイン内に埋め込んで表示。`i` / `Enter` / `Ctrl+G` / `:edit` で開き、保存して閉じると反映。`#` で始まる行は無効化、URL 欄と Params 欄のクエリは双方向に自動同期)
 - Params / Headers / Body の書式チェック (エディタを閉じた後と送信前。壊れた JSON や `:` のないヘッダ行などを行番号付きで知らせる)
 - 非同期送信 (UI をブロックしない / スピナー表示 / 30 秒タイムアウト)
 - レスポンスのステータス・所要時間・サイズ・ヘッダ表示、JSON の自動整形
 - HTML レスポンスのプレビュー (Preview タブ。ヘッドレス Chromium で描画し、kitty graphics protocol で端末に表示)
 - リクエストに対応する curl コマンドの表示 (cURL タブ、bash / zsh / sh 向け)
-- Visual モードでの文字選択とクリップボードへのコピー (`v` / `V` → `y`。cURL タブやレスポンスの Body / Headers でも可)
+- クリップボードへのコピー (テキスト欄は `y` で全文コピー、cURL タブとレスポンスの Body / Headers は Visual モード `v` / `V` → `y` や `yy` などで選択コピー)
 - コレクション管理 (新規 / 複製 / 削除 / 名前変更) と JSON ファイルへの保存
 - `.http` / `.rest` ファイル (VS Code REST Client / JetBrains HTTP Client 形式) の取り込み (`curl_tui api.http`)
-- キーバインドのカスタマイズ (JSONC の設定ファイル。`:config` でエディタが開き、保存して閉じると反映)
-- Vim 形式のキーマッピング (`~/.config/curl_tui/vimrc` に `imap jj <Esc>` のように書ける。`:vimrc` で編集)
+- キーバインドのカスタマイズ (JSONC の設定ファイル。`:config` でエディタが開き (vi / vim / nvim は埋め込み)、保存して閉じると反映)
 - 表示言語は英語 (既定) / 日本語 (設定ファイルに `"lang": "ja"`)
-- マウス操作 (クリックでペイン / リクエスト / タブ / カーソル位置を選択、ホイールでスクロール)
-- ブラケットペースト対応、日本語などの全角文字の入力に対応
+- マウス操作 (クリックでペイン / リクエスト / タブを選択、cURL / Response ビューではカーソル位置を選択、ホイールでスクロール)
+- ブラケットペースト対応、日本語などの全角文字の入力に対応 (`:` コマンドライン・リクエスト名の入力)
 
 ## インストール
 
@@ -48,6 +46,21 @@ macOS でダウンロードしたバイナリが「開発元を検証できな�
 `xattr -d com.apple.quarantine curl_tui` を実行してください。
 
 ソースからビルドする場合は `cargo install --path .` でインストールできます。
+
+### ダウンロードしたファイルの検証
+
+0.3.1 より後のリリースには、GitHub Actions でビルドしたことを証明する attestation が付いています。
+[GitHub CLI](https://cli.github.com/) があれば、checksum を控えておかなくても検証できます。
+
+```sh
+gh attestation verify curl_tui-<version>-x86_64-unknown-linux-musl.tar.gz \
+  --repo kouphasi/curl_tui \
+  --signer-workflow kouphasi/curl_tui/.github/workflows/release.yml \
+  --source-ref refs/tags/<version>
+```
+
+`--source-ref` で、そのバージョンのタグからビルドされたことまで確認します。
+検証の対象は配布している `.tar.gz` / `.zip` で、展開後のバイナリではありません。
 
 ## 使い方
 
@@ -87,13 +100,13 @@ Content-Type: application/json
 
 ### キー操作
 
-Vim 風の操作感になっています。モードは **NORMAL** / **INSERT** / **COMMAND** の 3 つで、
-Normal はブロックカーソル、Insert はバーカーソルで表示されます。
+Vim 風の操作感になっています。テキスト欄 (URL / Params / Headers / Body) の編集はすべて `$EDITOR` で行い、vi / vim / nvim ならペイン内に埋め込んで表示します。モードは **NORMAL** / **VISUAL** (cURL・Response 用) / **COMMAND** / **EDIT** (埋め込んだエディタの操作中) で、コマンドラインとリクエスト名入力はバーカーソル、それ以外はブロックカーソルで表示されます (**EDIT** ではエディタの指定に従います)。
 
 #### 全体
 
 | キー | 動作 |
 | --- | --- |
+| `1` / `2` / `3` / `4` | ペインへ移動 (`[1]` Collection / `[2]` URL / `[3]` Request / `[4]` Response) |
 | `Ctrl+H` / `Ctrl+J` / `Ctrl+K` / `Ctrl+L` | ペイン移動 (左 / 下 / 上 / 右) |
 | `Ctrl+W` `h`/`j`/`k`/`l` | ペイン移動 (`Ctrl+W w` / `W` で順送り / 逆送り) |
 | `Shift+Esc` / `Ctrl+W z` | 選択中のペインを全画面表示 / 元に戻す |
@@ -102,9 +115,8 @@ Normal はブロックカーソル、Insert はバーカーソルで表示され
 | `m` / `M` | (URL ペイン) メソッド切り替え |
 | `Tab` / `Shift+Tab` | タブ切り替え (Request / Response ペイン) |
 | `?` | ヘルプ |
-| `Ctrl+G` / `:edit` (`:e`) | 選択中のテキスト欄 (URL / Params / Headers / Body) を `$EDITOR` で開き、保存して閉じると反映 (`u` で元に戻せる) |
+| `i` / `Enter` / `Ctrl+G` / `:edit` (`:e`) | 選択中のテキスト欄 (URL / Params / Headers / Body) を `$EDITOR` で開き、保存して閉じると反映 |
 | `:config` | キーバインドの設定ファイルをエディタで開く |
-| `:vimrc` | Vim 形式のマッピング (vimrc) をエディタで開く |
 | `q` / `Ctrl+C` | 終了 |
 
 #### マウス
@@ -114,8 +126,8 @@ Normal はブロックカーソル、Insert はバーカーソルで表示され
 | ペインをクリック | そのペインにフォーカス |
 | Collection のリクエストをクリック | リクエストを選択 |
 | タブ (Params / Headers / Body / cURL、Body / Headers / Preview) をクリック | タブ切り替え |
-| テキスト欄 (URL / Params / Headers / Body / cURL、Response の Body / Headers) をクリック | クリックした位置にカーソルを移動 |
-| Response / cURL タブ上でホイール | スクロール |
+| cURL タブ・Response の Body / Headers をクリック | クリックした位置にカーソルを移動 |
+| Request / Response 上でホイール | スクロール |
 
 マウス操作を受け取るため、端末の文字選択 (コピー) は `Shift` を押しながらドラッグしてください
 (端末によっては `Option` / `Alt`)。
@@ -129,23 +141,25 @@ Collection から `Ctrl+L` で戻ると、直前にいた右側のペインに�
 
 #### テキスト欄 (URL / Params / Headers / Body)
 
+テキスト欄にはカーソルを表示せず、編集はすべて `$EDITOR` で行います。
+
 | キー | 動作 |
 | --- | --- |
-| `h` `j` `k` `l`, `w` `b` `e`, `0` `^` `$`, `gg` `G` | カーソル移動 |
-| `i` `a` `I` `A` `o` `O` (`Enter` = `A`) | Insert モードへ (`Esc` で Normal に戻る) |
-| `x` `X` `s` `S` `D` `C` `r{文字}` | 1 文字削除 / 置換 / 行末まで削除 など |
-| `d` `c` `y` + モーション | `dw` `cw` `d$` `dj` `dgg` `dd` `cc` `yy` など |
-| `p` / `P`, `Y` | 貼り付け (後 / 前)、行ヤンク |
-| `v` / `V` | Visual モード (文字単位 / 行単位) で選択。`y` でクリップボードにコピー |
-| `u` | 元に戻す (Insert 1 回分をまとめて戻す) |
-| `Ctrl+G` (Normal 中) / `:edit` | 欄の内容を `$EDITOR` で開く。保存して閉じると反映 (`u` で編集前に戻せる)。Body は中身に応じて `.json` / `.html` / `.xml` の一時ファイルになるのでハイライトが効く |
-| `Tab` (Insert 中) | 半角スペース 2 つを挿入 (Params / Headers / Body のみ) |
-| `Ctrl+W` / `Ctrl+H` (Insert 中) | 直前の単語 / 1 文字を削除 |
-| `Ctrl+A` / `Ctrl+E` / `Ctrl+K` / `Ctrl+U` (Insert 中) | 行頭 / 行末 / 行末まで削除 / 全消去 |
+| `i` `a` `I` `A` `o` `O` `s` `S` `c` `C` `Enter` `Ctrl+G` / `:edit` | 欄の内容を `$EDITOR` で開く。保存して閉じると反映。Body は中身に応じて `.json` / `.html` / `.xml` の一時ファイルになるのでハイライトが効く |
+| `y` / `Y` | 欄の全文をクリップボードにコピー |
+| `j` `k` / `↓` `↑` / `Ctrl+E` `Ctrl+Y` | (Params / Headers / Body) 1 行スクロール |
+| `Ctrl+D` / `Ctrl+U`, `Ctrl+F` / `Ctrl+B` (`PgDn` / `PgUp`) | (Params / Headers / Body) 半ページ / 1 ページ送り |
+| `gg` / `G` (`Home` / `End`) | (Params / Headers / Body) 先頭 / 末尾へ |
 
-#### 選択とコピー (Visual モード)
+- `$VISUAL` / `$EDITOR` が vi / vim / nvim なら、エディタは編集する欄のペインの中で動きます。普段の設定やプラグインもそのまま使えます。それ以外のエディタは TUI を一時的に抜けて開きます。
+- 埋め込んだエディタの操作中はキー入力をすべてエディタに渡します。`:wq` で反映して閉じ、`:q!` で変更を捨てて閉じます。例外は `Shift+Esc` で、ペインの全画面表示を切り替えます (`Shift+Esc` を使えない端末では、エディタを開く前に `Ctrl+W z` で全画面にしてください)。
+- URL 欄は編集している間だけペインが高くなります。
+- URL 欄は 1 行のため先頭から表示し、はみ出した部分は切り捨てます (全文は `$EDITOR` か cURL タブで確認できます)。
+- Params / Headers / Body をスクロールした状態で `$EDITOR` を開くと、表示中の先頭行から開きます (書式エラーがある場合はエラーの行から開きます)。
 
-URL / Params / Headers / Body に加えて、編集できない cURL タブと Response の Body / Headers タブでも使えます。
+#### 選択とコピー (Visual モード: cURL / Response)
+
+編集できない cURL タブと Response の Body / Headers タブで使えます。
 
 | キー | 動作 |
 | --- | --- |
@@ -156,10 +170,7 @@ URL / Params / Headers / Body に加えて、編集できない cURL タブと R
 | `Esc` | 選択を解除 |
 
 - キーは設定ファイルで変えられます (コンテキスト `Visual` / `TextView`、コマンド `vim::Visual` / `vim::VisualLine` / `vim::VisualSwapEnds` / `vim::Yank`)。
-- Visual モードでは文字列を変更できません (`x` `d` `c` などは無視されます)。
-- Normal モードの `yy` `yw` `y$` `Y` などのヤンクもクリップボードにコピーされます (`d` / `x` での削除はコピーされません)。
-- cURL タブと Response の Body / Headers タブは読み取り専用です。カーソル移動・選択・ヤンクだけができ、
-  `x` `r` `i` `p` などの文字列を変えるキーは無視されます。
+- Normal モードの `yy` `yw` `y$` `Y` などのヤンクもクリップボードにコピーされます。
 - コピーは OS のコピーコマンド (macOS: `pbcopy`、Wayland: `wl-copy`、X11: `xclip` / `xsel`) と、
   端末への OSC 52 エスケープシーケンスの両方で行います。SSH 越しや Windows では OSC 52 に対応した端末
   (kitty / Ghostty / WezTerm / iTerm2 / Windows Terminal など) が必要です。tmux では `set -g set-clipboard on` にしてください。
@@ -180,7 +191,7 @@ URL / Params / Headers / Body に加えて、編集できない cURL タブと R
 | `Tab` / `Shift+Tab` | (Response) Body / Headers / Preview タブ切り替え (Preview は HTML のときだけ) |
 | `+` / `-` / `0` | (Preview タブ) 拡大 / 縮小 / 倍率リセット |
 
-入力途中のキー (`d`, `g`, `^W` など) はヘッダ行の右端に表示されます。`Esc` で取り消せます。
+入力途中のキー (`y`, `g`, `^W` など) はヘッダ行の右端に表示されます。`Esc` で取り消せます。
 
 ## 表示言語
 
@@ -203,7 +214,7 @@ URL / Params / Headers / Body に加えて、編集できない cURL タブと R
 何も書かなければ上の表の既定のキーのままです。
 
 1. TUI で `:config` を実行する (`app::OpenConfig` をキーに割り当てることもできます)
-2. `$VISUAL` / `$EDITOR` (未設定なら `vi`) で設定ファイルが開く。初回は雛形が作られます
+2. `$VISUAL` / `$EDITOR` (未設定なら `vi`) で設定ファイルが開く。vi / vim / nvim なら Collection 以外のペインに重ねて表示される。初回は雛形が作られます
 3. 編集して保存し、エディタを終了すると、その場で反映される
 
 GUI のエディタを使う場合は、`EDITOR="code --wait"` のように閉じるまで待つオプションを付けてください。
@@ -221,10 +232,6 @@ GUI のエディタを使う場合は、`EDITOR="code --wait"` のように閉�
         "space w": "app::Save",  // Space → w で保存
         "q": null                // q では終了しない
       }
-    },
-    {
-      "context": "Insert",
-      "bindings": { "j k": "vim::NormalMode" }  // jk で Normal モードへ
     }
   ]
 }
@@ -232,9 +239,14 @@ GUI のエディタを使う場合は、`EDITOR="code --wait"` のように閉�
 
 - 設定は既定のキーバインドに追加・上書きされます。同じキーが複数当てはまるときは後に書いたものが優先です
 - `null` を指定すると、そのキーの割り当てを無効にできます
-- `"context"` は `Normal` / `Insert` / `Collection` / `Url` / `Request` / `Response` / `Editor` などの名前を
+- `"context"` は `Normal` / `Visual` / `Collection` / `Url` / `Request` / `Response` / `Editor` / `TextView` などの名前を
   `&&` `||` `!` `( )` で組み合わせて書きます (例: `"Normal && Collection"`)。省略するとどこでも有効です
 - キーは `ctrl-r` / `shift-g` / `escape` / `f5` のように書き、続けて押すキーは `"g g"` のように空白で区切ります
+
+> **0.4.0 の破壊的変更**:
+> - TUI 内の Insert モードとテキスト欄の Vim 編集を廃止し、編集を外部エディタ (`$EDITOR`) に一本化しました。これに伴い、コンテキスト `Insert` とコマンド `vim::Insert*` / `vim::Append*` / `vim::OpenLine*` / `vim::Delete*` / `vim::Change*` / `vim::Substitute*` / `vim::Paste*` / `vim::Undo` / `vim::ReplaceChar` / `editor::Newline` / `editor::InsertTab` を削除しています。
+> - Vim 形式のキーマッピング (`vimrc` / `:vimrc` / `CURL_TUI_VIMRC` / `app::OpenVimrc`) を廃止し、キーバインドの設定を `config.jsonc` に一本化しました。既存の `vimrc` ファイルは読み込まれず、起動時に廃止の案内が表示されます。
+> - `config.jsonc` に削除されたコンテキストやコマンドが残っている場合、その項目は警告を出して読み飛ばされ、残りのキーバインドは有効になります。不要な記述は `:config` から削除してください。
 
 コンテキスト・コマンド名とその動作・既定のキーバインドの一覧は、設定ファイルの後半にコメントで入っています
 (`:config` で開くたびに最新の内容に更新されます)。既定のキーバインドは設定と同じ書式なので、
@@ -243,47 +255,7 @@ GUI のエディタを使う場合は、`EDITOR="code --wait"` のように閉�
 | 環境変数 | 意味 |
 | --- | --- |
 | `CURL_TUI_CONFIG` | 設定ファイルの場所を変える |
-| `CURL_TUI_VIMRC` | vimrc の場所を変える (既定は設定ファイルと同じディレクトリの `vimrc`) |
 | `VISUAL` / `EDITOR` | `:config` / `:edit` (`Ctrl+G`) で使うエディタ (未設定なら `vi`) |
-
-## Vim 形式のマッピング (vimrc)
-
-`~/.config/curl_tui/vimrc` (`config.jsonc` と同じディレクトリ) に、`.vimrc` と同じ書き方でキーマッピングを書けます。
-TUI で `:vimrc` を実行するとエディタで開き、保存して閉じるとその場で反映されます (初回は例とリファレンスをコメントで書いた雛形が作られます)。
-`"keymap"` が「キー → コマンド」なのに対し、こちらは Vim と同じ「キー → キー列」の置き換えです。
-
-```vim
-" コメント
-imap jj <Esc>
-let mapleader = ' '
-nnoremap <Leader>w :w<CR>
-nnoremap <Leader>s <C-r>
-nnoremap q <Nop>
-vnoremap Y y
-set timeoutlen=500
-```
-
-| コマンド | 有効なモード |
-| --- | --- |
-| `imap` / `inoremap` | Insert |
-| `nmap` / `nnoremap` | Normal |
-| `vmap` / `xmap` / `vnoremap` / `xnoremap` | Visual |
-| `omap` / `onoremap` | オペレータ (`d` / `c` / `y`) の後 |
-| `cmap` / `cnoremap` | `:` コマンドライン・リクエスト名の入力欄 |
-| `map` / `noremap` | Normal + Visual + オペレータの後 |
-| `map!` / `noremap!` | Insert + コマンドライン |
-| `unmap` / `nunmap` / `iunmap` / … | 前に書いたマッピングを取り消す |
-
-- 右辺は「代わりに押すキー」なので、`:w<CR>` のような `:` コマンドや `"keymap"` で割り当てたキーも含め、手で打てるものは何でも書けます
-- `map` 系は展開後のキーにもマッピングを適用し、`noremap` 系は適用しません (Vim と同じ)
-- 続きのキーが `timeoutlen` (既定 1000 ミリ秒) の間に来なければ、押したキーはそのまま (または短いマッピングとして) 処理されます。
-  `jj` のマッピングがあっても `j` を 1 回だけ打てば、少し待つと `j` が入力されます。`set notimeout` で待ち続けます
-- `<Leader>` はマッピングを書いた時点の `mapleader` で展開されます (既定は `\`)。`let mapleader` はマッピングより前に書いてください
-- キーの表記: `<Esc>` `<CR>` `<Tab>` `<S-Tab>` `<BS>` `<Del>` `<Space>` `<Up>` `<F5>` `<C-x>` `<M-x>` (`<A-x>`)
-  `<lt>` `<Bar>` `<Bslash>` `<Leader>` `<LocalLeader>`。`<silent>` などの引数は書けますが無視します (`<nowait>` は有効)
-- 既定のキーを無効にするには `nnoremap q <Nop>` のように `<Nop>` に割り当てます
-- 対応していないコマンド (`set number` / `autocmd` / `<expr>` など) はエラーになり、ステータス行に何行目かが表示されます
-- 場所は環境変数 `CURL_TUI_VIMRC` で変えられます
 
 ## HTML プレビュー (Preview タブ)
 
@@ -315,7 +287,7 @@ Preview タブを開くと、ヘッドレス Chromium で HTML を Response ペ�
 
 ## 書式チェック
 
-Params / Headers / Body の中身は、外部エディタで編集して閉じた後と、送信する直前に検査します。
+Params / Headers / Body の中身は、エディタで編集して閉じた後と、送信する直前に検査します。
 `#` で始まる行 (無効にした行) は検査しません。
 
 | 欄 | エラー (送信を止める) | 警告 (送信はする) |
@@ -324,10 +296,10 @@ Params / Headers / Body の中身は、外部エディタで編集して閉じ�
 | Headers | `:` がない、ヘッダ名に空白や記号がある、値に制御文字がある | `Content-Type` が複数ある、`Content-Length` / `Host` を手で書いている、値に日本語など ASCII 以外の文字がある |
 | Body | `Content-Type` が JSON (`application/json` や `+json`) なのに JSON として読めない | `Content-Type` がなく、`{` / `[` で始まる (JSON として壊れていればその位置も)、form (`application/x-www-form-urlencoded`) のキーが空・空白がエンコードされていない、GET / HEAD に Body がある |
 
-- **エディタを閉じた後**: 最初の問題の行と内容をステータス行に出し、カーソルをその位置に置きます。
-  そのまま `Ctrl+G` / `:edit` で開き直すと、その行から開きます
+- **エディタを閉じた後**: 最初の問題の行と内容をステータス行に出し、その行が見える位置までスクロールします。
+  そのまま `i` / `Ctrl+G` / `:edit` で開き直すと、その行から開きます
   (vi / vim / nvim / nano / emacs / micro / kak / VS Code (`code`) / Cursor / Sublime Text (`subl`) / Helix (`hx`) / Zed などに対応)
-- **送信前**: エラーがあると送信せず、問題のある欄のタブを開いてカーソルをその位置に置きます。
+- **送信前**: エラーがあると送信せず、問題のある欄のタブを開いて該当行までスクロールします。
   内容を変えずにもう一度送信すると、エラーを無視してそのまま送ります。
   警告だけなら送信し、レスポンスのステータスの後ろに `⚠` 付きで添えます
 
@@ -346,10 +318,11 @@ src/
 ├── app.rs         # アプリ状態と Vim 風キー処理 (I/O を持たない状態機械)
 ├── keymap.rs      # コマンド名 / コンテキスト / 既定のキーバインド
 ├── config.rs      # 設定ファイル (JSONC) の読み込みと雛形の生成
-├── vimrc.rs       # vimrc ファイル (Vim 形式のキーマッピング) の読み込みと雛形の生成
 ├── i18n.rs        # 表示言語 (英語 / 日本語) の切り替え
 ├── ui.rs          # Ratatui による描画
-├── editor.rs      # 単一行 / 複数行テキストエディタ (単語移動・範囲削除・undo)
+├── editor.rs      # 単一行入力・読み取り専用ビュー向けのテキストバッファ (単語移動・折り返し)
+├── embed.rs       # ペインに埋め込むエディタ (擬似端末 + 端末エミュレータ)
+├── embed/keys.rs  # キー・ペースト・マウスを端末のバイト列に変換
 ├── clipboard.rs   # クリップボードへのコピー (コピーコマンド / OSC 52)
 ├── curl.rs        # curl コマンド生成 (bash / zsh / sh 向け)
 ├── model.rs       # Request / Response / ヘッダ・パラメータのパース、curl 生成
@@ -360,6 +333,7 @@ src/
 └── collection.rs  # コレクションの保存 / 読み込み
 tests/
 ├── http_integration.rs  # ローカルのモック HTTP サーバに実際に送信する結合テスト
+├── embedded_editor.rs   # アプリを擬似端末で動かし、埋め込んだ vim / nvim で編集するテスト
 ├── curl_shells.rs       # 生成した curl コマンドを実際のシェルで解釈させるテスト
 └── preview_render.rs    # 実際のブラウザで HTML を描画するテスト (CURL_TUI_BROWSER 指定時のみ)
 ```
@@ -373,6 +347,7 @@ cargo test
 - ユニットテスト: モデル・エディタ・キー操作・保存処理・描画 (`ratatui::backend::TestBackend`)
 - 結合テスト: Tokio で立てたモックサーバへの送信、タイムアウト、接続エラー、キー入力から送信までの流れ
 - シェルテスト: 生成した curl コマンドを bash / sh / dash / zsh で実行し、curl が受け取る引数が一致するか確認 (未インストールのシェルはスキップ)
+- 埋め込みエディタのテスト: アプリ本体を擬似端末で起動し、vim / nvim で各欄と設定ファイルを編集して反映を確認 (未インストールのエディタはスキップ)
 
 ## リリース手順
 
@@ -383,3 +358,8 @@ GitHub Actions (`.github/workflows/release.yml`) が各 OS 向けにビルドし
 git tag 0.2.1
 git push origin 0.2.1
 ```
+
+タグを push し直さずにワークフローを手動で実行するときは、タグを ref に指定します (`gh workflow run release.yml --ref 0.2.1`)。
+
+リポジトリ設定の Releases で「Enable release immutability」を有効にしておくと、公開後のファイルとタグは変更できなくなります。
+公開したリリースに問題があった場合は、同じタグを使い回さず新しいバージョンを出してください。
